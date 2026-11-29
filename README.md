@@ -2,30 +2,15 @@
 
 [![CI](https://github.com/webfold-ai/transcode/actions/workflows/ci.yml/badge.svg)](https://github.com/webfold-ai/transcode/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/webfold-ai/transcode/badge)](https://scorecard.dev/viewer/?uri=github.com/webfold-ai/transcode)
+Rust code that decodes and encodes audio, image and video formats (PNG, JPEG, FLAC, AAC, H.264 and others), written from scratch with no C libraries.
 
-Pure-Rust audio, image and video codecs, written from scratch. The library uses only `std`:
-no ffmpeg, libpng, libjpeg, zlib or other C libraries at runtime.
+## Status
 
-**Status: 0.1.0, pre-release.** Some formats are complete in both directions and others are
-partial or encode-only. The per-format table below and [ROADMAP.md](ROADMAP.md) are the
-authoritative status. Nothing here is a claim of conformance with a specification beyond what
-the tests check.
+0.1.0, pre-release. There is no release yet; use it from git. Some formats work in both directions and others are partial or encode-only. The table under "What works today" and [ROADMAP.md](ROADMAP.md) are the authoritative status. Nothing here claims conformance with a specification beyond what the tests check. The library uses only `std`: no ffmpeg, libpng, libjpeg, zlib or other C libraries at runtime.
 
-## Patents and licensing
+## What it does
 
-transcode is licensed under the Apache License, Version 2.0. The licence covers this code. It does
-not license anyone under another party's patents.
-
-Several formats in this crate are covered by patents in some jurisdictions. H.264 and AAC are
-licensed through patent pools (Via LA), and royalties can apply to products that ship an encoder or
-decoder for them. The MP4, MKV and HEIF writers carry H.264, so the same applies to their output.
-MP3's licensing program ended in 2017, and AV1 is offered royalty-free under AOMedia's published
-terms. [docs/STANDARDS.md](docs/STANDARDS.md) has the position for every format, with sources and
-how each was checked.
-
-Publishing source does not remove the need for a patent licence in a product. If you ship software
-that includes these codecs, you are responsible for the licences it needs. All modules in this
-repository are published.
+The library reads and writes the formats in the table below. A command-line program converts WAV audio (sample rate, bit depth, channels) and runs self-tests for individual codec stages. Some integration tests check H.264 and AV1 output against ffmpeg when ffmpeg is installed.
 
 ## What works today
 
@@ -50,6 +35,22 @@ encoder. Round-trip and external-decoder checks are listed in the Verification s
 Other modules: `preview` renders a decoded RGBA image as a grayscale text preview
 (`src/preview.rs`).
 
+## Patents and licensing
+
+transcode is licensed under the Apache License, Version 2.0. The licence covers this code. It does
+not license anyone under another party's patents.
+
+Several formats in this crate are covered by patents in some jurisdictions. H.264 and AAC are
+licensed through patent pools (Via LA), and royalties can apply to products that ship an encoder or
+decoder for them. The MP4, MKV and HEIF writers carry H.264, so the same applies to their output.
+MP3's licensing program ended in 2017, and AV1 is offered royalty-free under AOMedia's published
+terms. [docs/STANDARDS.md](docs/STANDARDS.md) has the position for every format, with sources and
+how each was checked.
+
+Publishing source does not remove the need for a patent licence in a product. If you ship software
+that includes these codecs, you are responsible for the licences it needs. All modules in this
+repository are published.
+
 ## Standards and licensing
 
 Each format above follows a published specification, listed with its standards body in
@@ -70,7 +71,8 @@ secondary sources; see the "Source check" column in docs/STANDARDS.md.
 This crate is a codec implementation. It is not certified against any conformance suite and is
 not a licensed product from any codec vendor.
 
-## Build and test
+## Quick start
+
 
 ```sh
 cargo build --release
@@ -84,7 +86,7 @@ ffmpeg, so those checks always run there. The H.264 size report is `#[ignore]`d;
 
 Minimum supported Rust version: **1.89** (`rust-version` in `Cargo.toml`, checked in CI).
 
-## Library use
+### Library use
 
 ```rust
 use transcode::{flac, png};
@@ -98,7 +100,7 @@ Decoders return `Result<_, String>`. The design goal is that they never panic on
 input; the fuzz targets in `fuzz/` exist to test that goal, and it is not yet proven. The public
 modules are listed in `src/lib.rs`.
 
-## Command line
+### Command line
 
 ```sh
 transcode in.wav out.wav --rate 8000 --bits 16 --channels 1   # resample / depth / channels
@@ -125,20 +127,30 @@ transcode --bench 10          # time each operation on a synthetic signal
 Performance numbers are in [BENCHMARKS.md](BENCHMARKS.md). They come from one machine and mostly
 from a synthetic tone. Read that file before quoting any number.
 
-## Security
+## Scope and non-goals
 
-- The crate forbids `unsafe` code: `#![forbid(unsafe_code)]` is set on the library and the binary.
-- The library has no runtime dependencies.
-- Please report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
+- It is not a conformance-tested or vendor-licensed codec product.
+- Progressive JPEG, interlaced PNG, WebP decoding, lossy WebP, Opus decoding and H.264 or AV1 decoding are not supported (see the table).
+- AV1 and H.264 encoders are limited, as described in the table.
+- Fuzz coverage is short runs only. No long campaign has been done.
+- Performance numbers in [BENCHMARKS.md](BENCHMARKS.md) come from one machine and a mostly synthetic signal.
 
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Contributions that add a codec need test vectors,
 an external-decoder check where one exists, and a note on patent status for review.
 
-## License
+## Licence
 
 Apache License, Version 2.0. See [LICENSE](LICENSE).
 
 The licence covers this code only. It grants no rights under any patent that applies to a format
 this crate decodes or encodes; see [Patents and licensing](#patents-and-licensing).
+
+## Attribution
+
+Each format follows a published specification. [docs/STANDARDS.md](docs/STANDARDS.md) lists each standard with its publisher. Contributors are listed in [CONTRIBUTORS.md](CONTRIBUTORS.md).
+
+## Security contact
+
+Report vulnerabilities privately. See [SECURITY.md](SECURITY.md). Do not open a public issue. The crate forbids `unsafe` code and has no runtime dependencies.
