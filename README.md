@@ -1,5 +1,7 @@
 # transcode
 
+![transcode](assets/social-card.png)
+
 [![CI](https://github.com/webfold-ai/transcode/actions/workflows/ci.yml/badge.svg)](https://github.com/webfold-ai/transcode/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/webfold-ai/transcode/badge)](https://scorecard.dev/viewer/?uri=github.com/webfold-ai/transcode)
 Rust code that decodes and encodes audio, image and video formats (PNG, JPEG, FLAC, AAC, H.264 and others), written from scratch with no C libraries.
