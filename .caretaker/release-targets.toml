@@ -1,0 +1,16 @@
+# Release targets for caretaker-bump (the registry release guard).
+#
+# Every crate this repository publishes is a target on the organization's private
+# registry. The registry's address and credential are deployment configuration (the
+# environment), never repository content; `registry_name` is the name a developer or
+# CI Cargo config gives it.
+#
+# The guard refuses a release the registry is ahead of, a tag git never earned, or a
+# registry it cannot read. `caretaker-bump plan` reports; `caretaker-bump apply`
+# publishes at the tag and records the signed evidence receipt.
+
+[[target]]
+registry = "private"
+registry_name = "freighter"
+api = "cargo"
+repository = "transcode"
