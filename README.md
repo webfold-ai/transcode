@@ -142,6 +142,14 @@ from a synthetic tone. Read that file before quoting any number.
 See [CONTRIBUTING.md](CONTRIBUTING.md). Contributions that add a codec need test vectors,
 an external-decoder check where one exists, and a note on patent status for review.
 
+## Publishing
+
+Crates from this repository go to the organization's private registry, never crates.io:
+`transcode` declares `publish = ["freighter"]`, where `freighter` is the registry name a
+developer or CI Cargo config defines (the registry's address and credential are not repository
+content). The release target is in `.caretaker/release-targets.toml`; releases are planned and
+applied by caretaker at the release tag, not by a hand `cargo publish`.
+
 ## Licence
 
 Apache License, Version 2.0. See [LICENSE](LICENSE).

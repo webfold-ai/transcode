@@ -14,6 +14,9 @@ repository = "https://github.com/webfold-ai/transcode"
 readme = "README.md"
 keywords = ["codec", "audio", "image", "video"]
 categories = ["multimedia", "multimedia::audio", "multimedia::images", "multimedia::video"]
+# Published to the organization's private registry only, never to crates.io: the
+# registry is named `freighter` in a developer/CI Cargo config (see README.md).
+publish = ["freighter"]
 
 [[bin]]
 name = "transcode"
