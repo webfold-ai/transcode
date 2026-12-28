@@ -681,7 +681,7 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
 }
 
 /// Decode a still PNG with explicit input and pixel budgets, before inflation.
-/// Non-interlaced: 8/16-bit samples or packed 1/2/4-bit grayscale/indexed color.
+/// Non-interlaced or Adam7: 8/16-bit samples or packed 1/2/4-bit grayscale/indexed color.
 /// Sixteen-bit channels are projected to their high byte in canonical RGBA8.
 pub fn decode_bounded(
     data: &[u8],
@@ -787,8 +787,8 @@ fn decode_inner(
             "PNG: unsupported bit depth {bit_depth} for color type {color_type}"
         ));
     }
-    if interlace != 0 {
-        return Err("PNG: interlaced images not supported".into());
+    if interlace > 1 || (interlace == 1 && !still_only) {
+        return Err("PNG: interlace unsupported by this decode entrypoint".into());
     }
     if width == 0 || height == 0 {
         return Err("PNG: zero dimension".into());
@@ -807,14 +807,11 @@ fn decode_inner(
     let bpp = bits_per_pixel.div_ceil(8);
     let w = width as usize;
     let h = height as usize;
-    let stride = w
-        .checked_mul(bits_per_pixel)
-        .ok_or("PNG: dimension overflow")?
-        .div_ceil(8);
-    let expected = stride
-        .checked_add(1)
-        .and_then(|n| n.checked_mul(h))
-        .ok_or("PNG: dimension overflow")?;
+    let layout = raster_passes(w, h, bits_per_pixel, interlace == 1)?;
+    let expected = layout
+        .iter()
+        .try_fold(0usize, |n, p| n.checked_add(p.bytes))
+        .ok_or("PNG: total scanline length overflow")?;
     let rgba_len = w
         .checked_mul(h)
         .and_then(|n| n.checked_mul(4))
@@ -827,33 +824,134 @@ fn decode_inner(
             expected
         ));
     }
-
-    // Unfilter scanlines in place in the exact inflated raster. This avoids a
-    // second complete raw sample allocation, particularly for 16-bit RGBA.
-    for y in 0..h {
-        let off = y * (stride + 1);
-        let (before, current) = raw.split_at_mut(off);
-        let filter = current[0];
-        let previous = if y == 0 {
-            &[][..]
-        } else {
-            &before[off - stride..off]
-        };
-        unfilter(filter, &mut current[1..stride + 1], previous, bpp)?;
-    }
-
-    // Expand to RGBA8.
     let mut pixels = Vec::new();
     pixels
         .try_reserve_exact(rgba_len)
         .map_err(|_| "PNG: raster allocation refused")?;
     pixels.resize(rgba_len, 0);
-    for p in 0..w * h {
-        let dst = &mut pixels[p * 4..p * 4 + 4];
-        let row = &raw[p / w * (stride + 1) + 1..][..stride];
-        if packed {
-            let shift = 8 - usize::from(bit_depth) - (p % w * usize::from(bit_depth)) % 8;
-            let byte = row[(p % w * usize::from(bit_depth)) / 8];
+    let projection = PixelProjection {
+        bit_depth,
+        color_type,
+        bpp,
+        packed,
+        wide,
+        saturate_gray16,
+        palette: &palette,
+        trns: &trns,
+    };
+    let mut raw_offset = 0;
+    for pass in layout {
+        let pass_raw = &mut raw[raw_offset..raw_offset + pass.bytes];
+        raw_offset += pass.bytes;
+        // Adam7 filter history is local to each pass, including its first row.
+        for y in 0..pass.height {
+            let offset = y * (pass.stride + 1);
+            let (before, current) = pass_raw.split_at_mut(offset);
+            let filter = current[0];
+            let previous = if y == 0 {
+                &[][..]
+            } else {
+                &before[offset - pass.stride..offset]
+            };
+            let row = &mut current[1..pass.stride + 1];
+            unfilter(filter, row, previous, bpp)?;
+            let dst_y = pass.y0 + y * pass.dy;
+            for x in 0..pass.width {
+                let dst_x = pass.x0 + x * pass.dx;
+                let offset = (dst_y * w + dst_x) * 4;
+                projection.pixel(row, x, &mut pixels[offset..offset + 4])?;
+            }
+        }
+    }
+    Ok(Image {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Geometry of one scanline pass. No allocation proportional to image area
+/// is used here: an ordinary image has one pass, Adam7 has at most seven.
+#[derive(Clone, Copy, Debug)]
+struct RasterPass {
+    x0: usize,
+    y0: usize,
+    dx: usize,
+    dy: usize,
+    width: usize,
+    height: usize,
+    stride: usize,
+    bytes: usize,
+}
+
+fn raster_passes(
+    w: usize,
+    h: usize,
+    bits_per_pixel: usize,
+    adam7: bool,
+) -> Result<Vec<RasterPass>, String> {
+    const ADAM7: [(usize, usize, usize, usize); 7] = [
+        (0, 0, 8, 8),
+        (4, 0, 8, 8),
+        (0, 4, 4, 8),
+        (2, 0, 4, 4),
+        (0, 2, 2, 4),
+        (1, 0, 2, 2),
+        (0, 1, 1, 2),
+    ];
+    let specs: &[(usize, usize, usize, usize)] = if adam7 { &ADAM7 } else { &[(0, 0, 1, 1)] };
+    let mut passes = Vec::with_capacity(specs.len());
+    for &(x0, y0, dx, dy) in specs {
+        let width = w.saturating_sub(x0).div_ceil(dx);
+        let height = h.saturating_sub(y0).div_ceil(dy);
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let stride = width
+            .checked_mul(bits_per_pixel)
+            .ok_or("PNG: pass stride overflow")?
+            .div_ceil(8);
+        let bytes = stride
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(height))
+            .ok_or("PNG: pass length overflow")?;
+        passes.push(RasterPass {
+            x0,
+            y0,
+            dx,
+            dy,
+            width,
+            height,
+            stride,
+            bytes,
+        });
+    }
+    Ok(passes)
+}
+struct PixelProjection<'a> {
+    bit_depth: u8,
+    color_type: u8,
+    bpp: usize,
+    packed: bool,
+    wide: bool,
+    saturate_gray16: bool,
+    palette: &'a [[u8; 3]],
+    trns: &'a [u8],
+}
+impl PixelProjection<'_> {
+    fn pixel(&self, row: &[u8], x: usize, dst: &mut [u8]) -> Result<(), String> {
+        let Self {
+            bit_depth,
+            color_type,
+            bpp,
+            saturate_gray16,
+            palette,
+            trns,
+            ..
+        } = *self;
+        if self.packed {
+            let shift = 8 - usize::from(bit_depth) - (x * usize::from(bit_depth)) % 8;
+            let byte = row[(x * usize::from(bit_depth)) / 8];
             let mask = (1u8 << bit_depth) - 1;
             let sample = (byte >> shift) & mask;
             if color_type == 0 {
@@ -873,10 +971,10 @@ fn decode_inner(
                     .ok_or("PNG: palette index out of range")?;
                 dst.copy_from_slice(&[rgb[0], rgb[1], rgb[2], *trns.get(index).unwrap_or(&255)]);
             }
-            continue;
+            return Ok(());
         }
-        let src = &row[(p % w) * bpp..][..bpp];
-        if wide {
+        let src = &row[(x) * bpp..][..bpp];
+        if self.wide {
             let sample = |c: usize| u16::from_be_bytes([src[c * 2], src[c * 2 + 1]]);
             let key = |c: usize| u16::from_be_bytes([trns[c * 2], trns[c * 2 + 1]]);
             let hi = |c: usize| (sample(c) >> 8) as u8;
@@ -909,7 +1007,7 @@ fn decode_inner(
                 6 => dst.copy_from_slice(&[hi(0), hi(1), hi(2), hi(3)]),
                 _ => unreachable!(),
             }
-            continue;
+            return Ok(());
         }
         match color_type {
             0 => {
@@ -956,15 +1054,10 @@ fn decode_inner(
             }
             _ => unreachable!(),
         }
+
+        Ok(())
     }
-
-    Ok(Image {
-        width,
-        height,
-        pixels,
-    })
 }
-
 // ─────────────────────────────────────────────────────────────────────────
 // PNG encode
 // ─────────────────────────────────────────────────────────────────────────
@@ -1319,5 +1412,144 @@ mod wide_sample_tests {
             decode_bounded(&rgba, rgba.len(), 2).unwrap().pixels,
             [0, 2, 255, 128, 3, 128, 1, 4]
         );
+    }
+}
+
+#[cfg(test)]
+mod adam7_tests {
+    use super::*;
+
+    #[test]
+    fn passes_cover_each_pixel_once_and_exact_scanline_sizes() {
+        for w in 1..32 {
+            for h in 1..32 {
+                let passes = raster_passes(w, h, 8, true).unwrap();
+                let mut occupancy = vec![0u8; w * h];
+                let mut count = 0;
+                for p in passes {
+                    assert_eq!(p.bytes, (p.stride + 1) * p.height);
+                    for y in 0..p.height {
+                        for x in 0..p.width {
+                            occupancy[(p.y0 + y * p.dy) * w + p.x0 + x * p.dx] += 1;
+                            count += 1;
+                        }
+                    }
+                }
+                assert_eq!(count, w * h);
+                assert!(occupancy.iter().all(|&n| n == 1));
+            }
+        }
+        // Explicit odd 9x7 pass lengths, including one-bit row padding.
+        let dimensions: Vec<_> = raster_passes(9, 7, 1, true)
+            .unwrap()
+            .iter()
+            .map(|p| (p.width, p.height, p.stride, p.bytes))
+            .collect();
+        assert_eq!(
+            dimensions,
+            [
+                (2, 1, 1, 2),
+                (1, 1, 1, 2),
+                (3, 1, 1, 2),
+                (2, 2, 1, 4),
+                (5, 2, 1, 4),
+                (4, 4, 1, 8),
+                (9, 3, 2, 9)
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod adam7_external_fixture_tests {
+    use super::*;
+    // Independent ImageMagick Adam7 output; non-pixel ancillary chunks removed.
+    const RGBA: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 13, 0, 0, 0, 11, 8,
+        6, 0, 0, 1, 211, 181, 55, 247, 0, 0, 0, 121, 73, 68, 65, 84, 40, 207, 189, 204, 43, 10,
+        196, 48, 20, 133, 225, 255, 66, 161, 162, 48, 144, 138, 168, 170, 48, 34, 34, 48, 16, 81,
+        10, 181, 17, 93, 65, 233, 146, 186, 160, 187, 192, 17, 67, 68, 152, 80, 136, 137, 248, 196,
+        125, 156, 35, 62, 42, 27, 220, 3, 7, 23, 112, 73, 138, 154, 202, 141, 63, 53, 44, 144, 50,
+        89, 163, 186, 60, 12, 188, 9, 240, 83, 12, 226, 147, 218, 23, 184, 154, 252, 233, 106, 158,
+        142, 65, 62, 81, 77, 189, 114, 198, 194, 191, 14, 7, 39, 126, 215, 105, 4, 211, 34, 183,
+        153, 22, 221, 66, 182, 53, 100, 1, 243, 5, 61, 140, 27, 192, 88, 235, 153, 182, 0, 0, 0, 0,
+        73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    // Independent ImageMagick Adam7 output; non-pixel ancillary chunks removed.
+    const BINARY: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 13, 0, 0, 0, 11, 1,
+        0, 0, 0, 1, 251, 206, 10, 90, 0, 0, 0, 18, 73, 68, 65, 84, 8, 215, 99, 96, 192, 10, 254,
+        32, 193, 85, 43, 144, 17, 0, 173, 193, 12, 131, 80, 125, 149, 248, 0, 0, 0, 0, 73, 69, 78,
+        68, 174, 66, 96, 130,
+    ];
+    // Independent ImageMagick Adam7 output; non-pixel ancillary chunks removed.
+    const RGBA16: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 13, 0, 0, 0, 11, 16,
+        6, 0, 0, 1, 131, 37, 235, 180, 0, 0, 1, 88, 73, 68, 65, 84, 56, 203, 141, 144, 177, 110,
+        130, 80, 20, 134, 63, 194, 213, 11, 4, 35, 169, 109, 138, 9, 137, 29, 180, 77, 28, 26, 155,
+        116, 176, 155, 35, 118, 234, 192, 216, 161, 143, 192, 218, 183, 176, 125, 2, 6, 6, 31, 129,
+        199, 184, 113, 234, 232, 200, 208, 7, 112, 112, 232, 0, 52, 128, 128, 222, 229, 207, 249,
+        207, 127, 207, 255, 159, 3, 249, 251, 216, 195, 100, 117, 191, 17, 240, 189, 159, 172, 220,
+        45, 192, 100, 53, 222, 176, 8, 97, 24, 141, 252, 175, 55, 120, 220, 191, 252, 84, 20, 119,
+        171, 241, 70, 131, 117, 56, 140, 236, 96, 17, 130, 19, 141, 252, 226, 199, 83, 8, 78, 116,
+        237, 227, 46, 65, 42, 51, 246, 183, 112, 27, 122, 191, 159, 46, 60, 56, 139, 103, 1, 235,
+        208, 137, 236, 0, 192, 137, 6, 62, 192, 48, 178, 131, 188, 49, 8, 10, 34, 19, 216, 190, 6,
+        211, 68, 170, 254, 220, 93, 130, 161, 204, 56, 67, 171, 134, 102, 60, 94, 130, 44, 241, 2,
+        94, 255, 173, 12, 101, 229, 104, 198, 0, 82, 89, 135, 10, 31, 101, 188, 161, 172, 67, 37,
+        99, 151, 176, 204, 75, 101, 198, 154, 237, 129, 158, 138, 93, 91, 196, 162, 46, 162, 10,
+        152, 38, 134, 234, 207, 179, 73, 205, 40, 75, 181, 128, 89, 98, 40, 89, 16, 113, 85, 120,
+        202, 231, 31, 218, 39, 214, 177, 18, 73, 182, 56, 149, 19, 8, 152, 37, 242, 204, 14, 101,
+        212, 224, 234, 93, 79, 245, 27, 219, 3, 145, 138, 93, 134, 189, 11, 241, 84, 63, 240, 64,
+        111, 208, 85, 118, 23, 105, 47, 71, 177, 203, 235, 99, 55, 138, 57, 128, 94, 231, 213, 137,
+        190, 122, 179, 114, 163, 203, 80, 175, 235, 212, 249, 96, 245, 141, 142, 77, 134, 122, 221,
+        80, 53, 235, 186, 46, 209, 104, 212, 112, 138, 75, 79, 218, 170, 251, 3, 207, 127, 232,
+        156, 83, 66, 80, 190, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
+    #[test]
+    fn independent_odd_adam7_rgba_and_binary_rasters() {
+        let im = decode_bounded(RGBA, RGBA.len(), 13 * 11).unwrap();
+        assert_eq!((im.width, im.height), (13, 11));
+        for y in 0..11usize {
+            for x in 0..13usize {
+                let px = &im.pixels[(y * 13 + x) * 4..][..4];
+                assert_eq!(
+                    px,
+                    [
+                        (40 + x * 7) as u8,
+                        (50 + y * 9) as u8,
+                        180,
+                        ((x * 17 + y * 11) % 256) as u8
+                    ]
+                );
+            }
+        }
+        let binary = decode_bounded(BINARY, BINARY.len(), 13 * 11).unwrap();
+        for y in 0..11usize {
+            for x in 0..13usize {
+                let g = if (x + y) % 2 == 0 { 0 } else { 255 };
+                assert_eq!(&binary.pixels[(y * 13 + x) * 4..][..4], &[g, g, g, 255]);
+            }
+        }
+        assert!(decode(RGBA).is_err()); // default route stays narrow
+        assert!(decode_bounded(RGBA, RGBA.len(), 13 * 11 - 1).is_err());
+    }
+    #[test]
+    fn independent_16bit_adam7_projection() {
+        let im = decode_bounded(RGBA16, RGBA16.len(), 13 * 11).unwrap();
+        assert_eq!((im.width, im.height), (13, 11));
+        for y in 0..11usize {
+            for x in 0..13usize {
+                assert_eq!(
+                    &im.pixels[(y * 13 + x) * 4..][..4],
+                    &[
+                        (x * 3100 >> 8) as u8,
+                        (y * 4700 >> 8) as u8,
+                        ((x + y) * 1000 >> 8) as u8,
+                        (((x * 1234 + y * 789) % 65536) >> 8) as u8
+                    ]
+                );
+            }
+        }
     }
 }
