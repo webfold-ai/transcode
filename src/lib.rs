@@ -22,6 +22,8 @@ pub mod h264_inter;
 pub mod h264_intra;
 pub mod h264bits;
 pub mod heif;
+#[cfg(feature = "webp-decode")]
+pub mod image_sanitize;
 pub mod jpeg;
 pub mod mjpeg;
 pub mod mkv;

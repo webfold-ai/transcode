@@ -22,6 +22,10 @@ publish = ["freighter"]
 name = "transcode"
 path = "src/main.rs"
 
+[[example]]
+name = "sanitize_still"
+required-features = ["webp-decode"]
+
 [profile.release]
 opt-level = 3
 

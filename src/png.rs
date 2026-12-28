@@ -234,7 +234,7 @@ fn fixed_dist_huffman() -> Huffman {
 }
 
 /// Inflate a raw DEFLATE stream (no zlib header) into `out`.
-fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     let mut br = BitReader::new(data);
     let mut out: Vec<u8> = Vec::new();
     loop {
@@ -252,6 +252,9 @@ fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
                     return Err("DEFLATE: stored block LEN/NLEN mismatch".into());
                 }
                 let start = out.len();
+                if len > limit.saturating_sub(start) {
+                    return Err("PNG: scanline byte budget exceeded".into());
+                }
                 out.resize(start + len, 0);
                 br.read_bytes(&mut out[start..start + len])?;
             }
@@ -261,7 +264,7 @@ fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
                 } else {
                     read_dynamic_tables(&mut br)?
                 };
-                inflate_block(&mut br, &lit, &dist, &mut out)?;
+                inflate_block(&mut br, &lit, &dist, &mut out, limit)?;
             }
             _ => return Err("DEFLATE: reserved block type 3".into()),
         }
@@ -325,12 +328,16 @@ fn inflate_block(
     lit: &Huffman,
     dist: &Huffman,
     out: &mut Vec<u8>,
+    limit: usize,
 ) -> Result<(), String> {
     loop {
         let sym = lit.decode(br)?;
         if sym == 256 {
             return Ok(());
         } else if sym < 256 {
+            if out.len() == limit {
+                return Err("PNG: scanline byte budget exceeded".into());
+            }
             out.push(sym as u8);
         } else {
             let li = (sym - 257) as usize;
@@ -345,6 +352,9 @@ fn inflate_block(
             let distance = DIST_BASE[dsym] as usize + br.bits(DIST_EXTRA[dsym] as u32)? as usize;
             if distance > out.len() {
                 return Err("DEFLATE: distance exceeds output".into());
+            }
+            if length > limit.saturating_sub(out.len()) {
+                return Err("PNG: scanline byte budget exceeded".into());
             }
             let start = out.len() - distance;
             for i in 0..length {
@@ -535,7 +545,7 @@ fn zlib_compress(data: &[u8]) -> Vec<u8> {
 }
 
 /// Un-zlib: strip 2-byte header + 4-byte Adler trailer, inflate, verify check.
-fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+fn zlib_decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     if data.len() < 6 {
         return Err("zlib: stream too short".into());
     }
@@ -547,7 +557,7 @@ fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err("zlib: preset dictionary not supported".into());
     }
     let body = &data[2..data.len() - 4];
-    let out = inflate(body)?;
+    let out = inflate(body, limit)?;
     let want = u32::from_be_bytes([
         data[data.len() - 4],
         data[data.len() - 3],
@@ -663,6 +673,23 @@ fn be32(b: &[u8]) -> u32 {
 /// Decode a PNG byte stream into 8-bit RGBA. Supports color types 0/2/3/4/6,
 /// 8-bit depth, non-interlaced.
 pub fn decode(data: &[u8]) -> Result<Image, String> {
+    decode_inner(data, u64::MAX, false)
+}
+
+/// Decode a still PNG with explicit input and pixel budgets, before inflation.
+/// The supported image subset remains 8-bit, non-interlaced.
+pub fn decode_bounded(
+    data: &[u8],
+    max_input_bytes: usize,
+    max_pixels: u64,
+) -> Result<Image, String> {
+    if data.len() > max_input_bytes || max_pixels == 0 {
+        return Err("PNG: input budget exceeded".into());
+    }
+    decode_inner(data, max_pixels.min(25_000_000), true)
+}
+
+fn decode_inner(data: &[u8], max_pixels: u64, still_only: bool) -> Result<Image, String> {
     if data.len() < 8 || data[..8] != SIGNATURE {
         return Err("PNG: bad signature".into());
     }
@@ -675,6 +702,8 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
     let mut idat: Vec<u8> = Vec::new();
     let mut palette: Vec<[u8; 3]> = Vec::new();
     let mut trns: Vec<u8> = Vec::new();
+    let mut seen_header = false;
+    let mut seen_end = false;
 
     while pos + 8 <= data.len() {
         let len = be32(&data[pos..]) as usize;
@@ -691,9 +720,10 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
         }
         match ctype {
             b"IHDR" => {
-                if len != 13 {
+                if len != 13 || (still_only && (seen_header || pos != 8)) {
                     return Err("PNG: bad IHDR length".into());
                 }
+                seen_header = true;
                 width = be32(&body[0..]);
                 height = be32(&body[4..]);
                 bit_depth = body[8];
@@ -709,12 +739,22 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
             }
             b"tRNS" => trns = body.to_vec(),
             b"IDAT" => idat.extend_from_slice(body),
-            b"IEND" => break,
+            b"IEND" => {
+                seen_end = len == 0 && body_start + len + 4 == data.len();
+                break;
+            }
+            b"acTL" if still_only => return Err("PNG: animated input unsupported".into()),
             _ => {} // skip ancillary chunks
         }
         pos = body_start + len + 4;
     }
 
+    if still_only && (!seen_header || !seen_end) {
+        return Err("PNG: incomplete still image".into());
+    }
+    if u64::from(width) * u64::from(height) > max_pixels {
+        return Err("PNG: pixel budget exceeded".into());
+    }
     if bit_depth != 8 {
         return Err(format!("PNG: only 8-bit depth supported (got {bit_depth})"));
     }
@@ -734,15 +774,21 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
         _ => return Err(format!("PNG: unsupported color type {color_type}")),
     };
     let bpp = channels; // 8-bit depth → channels == bytes/pixel
-    let raw = zlib_decompress(&idat)?;
-
     let w = width as usize;
     let h = height as usize;
-    let stride = w * bpp;
-    let expected = (stride + 1) * h;
-    if raw.len() < expected {
+    let stride = w.checked_mul(bpp).ok_or("PNG: dimension overflow")?;
+    let expected = stride
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(h))
+        .ok_or("PNG: dimension overflow")?;
+    let rgba_len = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("PNG: raster length overflow")?;
+    let raw = zlib_decompress(&idat, expected)?;
+    if raw.len() != expected {
         return Err(format!(
-            "PNG: decompressed size {} < expected {}",
+            "PNG: decompressed size {} != expected {}",
             raw.len(),
             expected
         ));
@@ -761,7 +807,7 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
     }
 
     // Expand to RGBA8.
-    let mut pixels = vec![0u8; w * h * 4];
+    let mut pixels = vec![0u8; rgba_len];
     for p in 0..w * h {
         let src = &unfiltered[p * bpp..p * bpp + bpp];
         let dst = &mut pixels[p * 4..p * 4 + 4];
@@ -770,13 +816,26 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
                 dst[0] = src[0];
                 dst[1] = src[0];
                 dst[2] = src[0];
-                dst[3] = 255;
+                dst[3] = if trns.len() == 2
+                    && u16::from(src[0]) == u16::from_be_bytes([trns[0], trns[1]])
+                {
+                    0
+                } else {
+                    255
+                };
             }
             2 => {
                 dst[0] = src[0];
                 dst[1] = src[1];
                 dst[2] = src[2];
-                dst[3] = 255;
+                dst[3] = if trns.len() == 6
+                    && (0..3).all(|c| {
+                        u16::from(src[c]) == u16::from_be_bytes([trns[c * 2], trns[c * 2 + 1]])
+                    }) {
+                    0
+                } else {
+                    255
+                };
             }
             3 => {
                 let idx = src[0] as usize;
@@ -916,7 +975,7 @@ mod tests {
         ];
         for inp in inputs {
             let comp = deflate(&inp);
-            let back = inflate(&comp).expect("inflate our own deflate");
+            let back = inflate(&comp, inp.len()).expect("inflate our own deflate");
             assert_eq!(back, inp, "self roundtrip failed for len {}", inp.len());
         }
     }
@@ -927,7 +986,7 @@ mod tests {
             .map(|i| ((i * 7 + i / 13) % 256) as u8)
             .collect();
         let z = zlib_compress(&data);
-        let back = zlib_decompress(&z).expect("zlib roundtrip");
+        let back = zlib_decompress(&z, data.len()).expect("zlib roundtrip");
         assert_eq!(back, data);
     }
 
@@ -970,5 +1029,48 @@ mod tests {
             assert_eq!(&img.pixels[p * 4..p * 4 + 3], &px[p * 4..p * 4 + 3]);
             assert_eq!(img.pixels[p * 4 + 3], 255);
         }
+    }
+}
+
+#[cfg(test)]
+mod bounded_still_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_scanlines_and_pixel_admission() {
+        let raw = vec![17u8; 1024];
+        let stream = zlib_compress(&raw);
+        assert_eq!(zlib_decompress(&stream, raw.len()).unwrap(), raw);
+        assert!(zlib_decompress(&stream, raw.len() - 1).is_err());
+        let image = encode(2, 2, &[100; 16], true).unwrap();
+        assert_eq!(
+            decode_bounded(&image, image.len(), 4).unwrap().pixels,
+            [100; 16]
+        );
+        assert!(decode_bounded(&image, image.len(), 3).is_err());
+        assert!(decode_bounded(&image, image.len() - 1, 4).is_err());
+    }
+
+    #[test]
+    fn color_key_redrawn_as_alpha() {
+        let mut bytes = SIGNATURE.to_vec();
+        let mut header = Vec::new();
+        header.extend_from_slice(&2u32.to_be_bytes());
+        header.extend_from_slice(&1u32.to_be_bytes());
+        header.extend_from_slice(&[8, 2, 0, 0, 0]);
+        write_chunk(&mut bytes, &[b'I', b'H', b'D', b'R'], &header);
+        write_chunk(
+            &mut bytes,
+            &[b't', b'R', b'N', b'S'],
+            &[0, 10, 0, 20, 0, 30],
+        );
+        write_chunk(
+            &mut bytes,
+            &[b'I', b'D', b'A', b'T'],
+            &zlib_compress(&[0, 10, 20, 30, 11, 20, 30]),
+        );
+        write_chunk(&mut bytes, &[b'I', b'E', b'N', b'D'], &[]);
+        let im = decode_bounded(&bytes, bytes.len(), 2).unwrap();
+        assert_eq!(im.pixels, [10, 20, 30, 0, 11, 20, 30, 255]);
     }
 }

@@ -528,6 +528,22 @@ struct Component {
 }
 
 pub fn decode(data: &[u8]) -> Result<Image, String> {
+    decode_inner(data, 100_000_000)
+}
+
+/// Decode a sequential JPEG with explicit input and pixel limits.
+pub fn decode_bounded(
+    data: &[u8],
+    max_input_bytes: usize,
+    max_pixels: u64,
+) -> Result<Image, String> {
+    if data.len() > max_input_bytes || max_pixels == 0 {
+        return Err("JPEG: input budget exceeded".into());
+    }
+    decode_inner(data, max_pixels.min(25_000_000))
+}
+
+fn decode_inner(data: &[u8], max_pixels: u64) -> Result<Image, String> {
     let basis = dct_basis();
     let mut qtables: [[u16; 64]; 4] = [[0; 64]; 4];
     let mut dc_huff: Vec<Option<HuffDec>> = (0..4).map(|_| None).collect();
@@ -590,8 +606,8 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
                 if blocks > data.len() as u64 * 16 {
                     return Err("JPEG: dimensions exceed data".into());
                 }
-                if (width as u64) * (height as u64) > 100_000_000 {
-                    return Err("JPEG: exceeds 100MP".into());
+                if (width as u64) * (height as u64) > max_pixels {
+                    return Err("JPEG: pixel budget exceeded".into());
                 }
                 let nc = *data
                     .get(p + 7)
@@ -1422,5 +1438,17 @@ mod writer_bench {
         eprintln!("  byte-wise (old): {:.3} ms", wmin * 1e3);
         eprintln!("  bulk u64+SWAR:   {:.3} ms", bmin * 1e3);
         eprintln!("  speedup: {:.2}x", wmin / bmin);
+    }
+}
+
+#[cfg(test)]
+mod bounded_image_tests {
+    use super::*;
+    #[test]
+    fn explicit_budgets_before_decode() {
+        let image = encode(2, 2, &[100; 16], 90).unwrap();
+        assert!(decode_bounded(&image, image.len(), 4).is_ok());
+        assert!(decode_bounded(&image, image.len(), 3).is_err());
+        assert!(decode_bounded(&image, image.len() - 1, 4).is_err());
     }
 }
