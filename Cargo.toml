@@ -32,10 +32,14 @@ opt-level = 3
 [features]
 default = []
 webp-decode = ["dep:image-webp"]
+jpeg-progressive = ["dep:zune-jpeg", "dep:zune-core"]
 
 [dependencies]
 # Existing lockfile-pinned independent Rust decoder, opt-in for bounded still WebP input.
 image-webp = { version = "=0.2.5", optional = true }
+# Optional progressive-only path; unsafe/SIMD defaults are disabled.
+zune-jpeg = { version = "=0.5.19", optional = true, default-features = false, features = ["std"] }
+zune-core = { version = "=0.5.6", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # Independent WebP decoder, used only to verify the encoder's output in tests.

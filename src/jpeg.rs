@@ -531,6 +531,9 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
     decode_inner(data, 100_000_000)
 }
 
+/// Native sequential decoder refusal for an identified progressive frame.
+pub(crate) const PROGRESSIVE_UNSUPPORTED: &str = "JPEG: progressive JPEG not supported";
+
 /// Decode a sequential JPEG with explicit input and pixel limits.
 pub fn decode_bounded(
     data: &[u8],
@@ -541,6 +544,76 @@ pub fn decode_bounded(
         return Err("JPEG: input budget exceeded".into());
     }
     decode_inner(data, max_pixels.min(25_000_000))
+}
+
+/// Opt-in progressive JPEG only. The native sequential codec is unchanged.
+/// The independently maintained pure Rust decoder has explicit dimension and
+/// scan limits and unsafe/SIMD features are disabled. Header admission and
+/// pixel-size checks occur before coefficient/pixel materialization. This is
+/// not a hard process RSS guarantee.
+#[cfg(feature = "jpeg-progressive")]
+pub fn decode_progressive_bounded(
+    data: &[u8],
+    max_input_bytes: usize,
+    max_pixels: u64,
+) -> Result<Image, String> {
+    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    use zune_jpeg::JpegDecoder;
+
+    let pixel_limit = max_pixels.min(25_000_000);
+    if data.is_empty() || data.len() > max_input_bytes || pixel_limit == 0 {
+        return Err("JPEG: input budget exceeded".into());
+    }
+    let dim_limit = pixel_limit.min(u64::from(u16::MAX)) as usize;
+    let options = DecoderOptions::default()
+        .set_max_width(dim_limit)
+        .set_max_height(dim_limit)
+        .set_strict_mode(true)
+        .set_use_unsafe(false)
+        .jpeg_set_max_scans(100)
+        .jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    decoder
+        .decode_headers()
+        .map_err(|_| "JPEG: invalid progressive header")?;
+    let info = decoder.info().ok_or("JPEG: missing frame information")?;
+    let (width, height) = (u32::from(info.width), u32::from(info.height));
+    let pixels = u64::from(width) * u64::from(height);
+    if !info.sof.is_progressive() || info.pixel_density != 8 || !matches!(info.components, 1 | 3) {
+        return Err("JPEG: unsupported progressive frame type".into());
+    }
+    if pixels == 0 || pixels > pixel_limit {
+        return Err("JPEG: pixel budget exceeded".into());
+    }
+    let size = usize::try_from(pixels)
+        .ok()
+        .and_then(|x| x.checked_mul(4))
+        .ok_or("JPEG: raster length overflow")?;
+    if decoder.output_buffer_size() != Some(size) {
+        return Err("JPEG: inconsistent raster length".into());
+    }
+    let mut raster = Vec::new();
+    raster
+        .try_reserve_exact(size)
+        .map_err(|_| "JPEG: allocation refused")?;
+    raster.resize(size, 0);
+    decoder
+        .decode_into(&mut raster)
+        .map_err(|_| "JPEG: invalid progressive raster")?;
+    let final_info = decoder
+        .info()
+        .ok_or("JPEG: missing final frame information")?;
+    if final_info.width != info.width
+        || final_info.height != info.height
+        || raster.chunks_exact(4).any(|p| p[3] != 255)
+    {
+        return Err("JPEG: inconsistent decoded raster".into());
+    }
+    Ok(Image {
+        width,
+        height,
+        pixels: raster,
+    })
 }
 
 fn decode_inner(data: &[u8], max_pixels: u64) -> Result<Image, String> {
@@ -636,7 +709,7 @@ fn decode_inner(data: &[u8], max_pixels: u64) -> Result<Image, String> {
                 }
                 p += len;
             }
-            0xC2 => return Err("JPEG: progressive JPEG not supported".into()),
+            0xC2 => return Err(PROGRESSIVE_UNSUPPORTED.into()),
             0xC4 => {
                 // DHT (may contain several tables)
                 let len = u16::from_be_bytes([data[p], data[p + 1]]) as usize;
@@ -1450,5 +1523,69 @@ mod bounded_image_tests {
         assert!(decode_bounded(&image, image.len(), 4).is_ok());
         assert!(decode_bounded(&image, image.len(), 3).is_err());
         assert!(decode_bounded(&image, image.len() - 1, 4).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "jpeg-progressive"))]
+mod progressive_tests {
+    use super::*;
+    const RGB_PROGRESSIVE: &[u8] = &[
+        255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 219, 0, 67,
+        0, 3, 2, 2, 3, 2, 2, 3, 3, 3, 3, 4, 3, 3, 4, 5, 8, 5, 5, 4, 4, 5, 10, 7, 7, 6, 8, 12, 10,
+        12, 12, 11, 10, 11, 11, 13, 14, 18, 16, 13, 14, 17, 14, 11, 11, 16, 22, 16, 17, 19, 20, 21,
+        21, 21, 12, 15, 23, 24, 22, 20, 24, 18, 20, 21, 20, 255, 219, 0, 67, 1, 3, 4, 4, 5, 4, 5,
+        9, 5, 5, 9, 20, 13, 11, 13, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+        20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+        20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 255, 194, 0, 17, 8, 0, 7, 0, 8, 3, 1, 34, 0, 2,
+        17, 1, 3, 17, 1, 255, 196, 0, 21, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+        255, 196, 0, 20, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 255, 218, 0, 12, 3,
+        1, 0, 2, 16, 3, 16, 0, 0, 1, 136, 84, 127, 255, 196, 0, 20, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 255, 218, 0, 8, 1, 1, 0, 1, 5, 2, 127, 255, 196, 0, 20, 17, 1, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 218, 0, 8, 1, 3, 1, 1, 63, 1, 127, 255,
+        196, 0, 20, 17, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 218, 0, 8, 1, 2, 1,
+        1, 63, 1, 127, 255, 196, 0, 20, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255,
+        218, 0, 8, 1, 1, 0, 6, 63, 2, 127, 255, 196, 0, 20, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 255, 218, 0, 8, 1, 1, 0, 1, 63, 33, 127, 255, 218, 0, 12, 3, 1, 0, 2, 0, 3,
+        0, 0, 0, 16, 251, 255, 196, 0, 20, 17, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        255, 218, 0, 8, 1, 3, 1, 1, 63, 16, 127, 255, 196, 0, 20, 17, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 255, 218, 0, 8, 1, 2, 1, 1, 63, 16, 127, 255, 196, 0, 20, 16, 1, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 218, 0, 8, 1, 1, 0, 1, 63, 16, 127, 255,
+        217,
+    ];
+    const GRAY_PROGRESSIVE: &[u8] = &[
+        255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 219, 0, 67,
+        0, 3, 2, 2, 3, 2, 2, 3, 3, 3, 3, 4, 3, 3, 4, 5, 8, 5, 5, 4, 4, 5, 10, 7, 7, 6, 8, 12, 10,
+        12, 12, 11, 10, 11, 11, 13, 14, 18, 16, 13, 14, 17, 14, 11, 11, 16, 22, 16, 17, 19, 20, 21,
+        21, 21, 12, 15, 23, 24, 22, 20, 24, 18, 20, 21, 20, 255, 194, 0, 11, 8, 0, 7, 0, 8, 1, 1,
+        17, 0, 255, 196, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 255, 218, 0,
+        8, 1, 1, 0, 0, 0, 1, 39, 255, 196, 0, 20, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 255, 218, 0, 8, 1, 1, 0, 1, 5, 2, 127, 255, 196, 0, 20, 16, 1, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 218, 0, 8, 1, 1, 0, 6, 63, 2, 127, 255, 196, 0, 20, 16, 1,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 218, 0, 8, 1, 1, 0, 1, 63, 33, 127,
+        255, 218, 0, 8, 1, 1, 0, 0, 0, 16, 255, 0, 255, 196, 0, 20, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 255, 218, 0, 8, 1, 1, 0, 1, 63, 16, 127, 255, 217,
+    ];
+
+    #[test]
+    fn independent_progressive_rgb_and_gray_with_exact_budget() {
+        for (data, target) in [
+            (RGB_PROGRESSIVE, [90, 130, 180]),
+            (GRAY_PROGRESSIVE, [120, 120, 120]),
+        ] {
+            let im = decode_progressive_bounded(data, data.len(), 56).unwrap();
+            assert_eq!((im.width, im.height), (8, 7));
+            assert!(im
+                .pixels
+                .chunks_exact(4)
+                .all(|p| (0..3).all(|c| p[c].abs_diff(target[c]) <= 2) && p[3] == 255));
+            assert!(decode_progressive_bounded(data, data.len(), 55).is_err());
+            assert!(decode_progressive_bounded(data, data.len() - 1, 56).is_err());
+            assert_eq!(
+                decode_bounded(data, data.len(), 56).err().as_deref(),
+                Some(PROGRESSIVE_UNSUPPORTED)
+            );
+        }
+        let sequential = encode(2, 2, &[100; 16], 90).unwrap();
+        assert!(decode_progressive_bounded(&sequential, sequential.len(), 4).is_err());
     }
 }

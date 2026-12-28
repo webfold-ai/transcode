@@ -1,7 +1,7 @@
 //! Pixel-only still-image sanitizer for local branding assets.
 //!
 //! Does not fetch URLs or retain input bytes/metadata. This is an explicit
-//! subset of Pillow's accepted inputs, not a drop-in replacement: PNG is non-interlaced (8/16-bit or packed grayscale/indexed), JPEG sequential, WebP still (feature-enabled).
+//! subset of Pillow's accepted inputs, not a drop-in replacement: PNG is non-interlaced (8/16-bit or packed grayscale/indexed), JPEG sequential or opt-in progressive, WebP still (feature-enabled).
 use crate::png::Image;
 use crate::{jpeg, png, webp};
 
@@ -40,7 +40,7 @@ pub fn sanitize_still(data: &[u8], max_input_bytes: usize) -> Result<(Format, Ve
             png::decode_bounded_for_branding(data, limit, MAX_PIXELS)?,
         )
     } else if data.starts_with(b"\xff\xd8\xff") && data.ends_with(b"\xff\xd9") {
-        (Format::Jpeg, jpeg::decode_bounded(data, limit, MAX_PIXELS)?)
+        (Format::Jpeg, decode_jpeg(data, limit)?)
     } else if data.len() >= 12
         && &data[..4] == b"RIFF"
         && &data[8..12] == b"WEBP"
@@ -62,6 +62,16 @@ pub fn sanitize_still(data: &[u8], max_input_bytes: usize) -> Result<(Format, Ve
         Format::Webp => encode_webp_compact(&raster),
     }?;
     Ok((format, encoded))
+}
+
+fn decode_jpeg(data: &[u8], limit: usize) -> Result<Image, String> {
+    match jpeg::decode_bounded(data, limit, MAX_PIXELS) {
+        #[cfg(feature = "jpeg-progressive")]
+        Err(e) if e == jpeg::PROGRESSIVE_UNSUPPORTED => {
+            jpeg::decode_progressive_bounded(data, limit, MAX_PIXELS)
+        }
+        other => other,
+    }
 }
 
 /// The same feature-pinned Rust WebP codec provides predictive lossless encoding
