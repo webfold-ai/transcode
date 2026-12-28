@@ -1,8 +1,7 @@
 //! Pixel-only still-image sanitizer for local branding assets.
 //!
 //! Does not fetch URLs or retain input bytes/metadata. This is an explicit
-//! subset of Pillow's accepted inputs, not a drop-in replacement: PNG is 8-bit
-//! non-interlaced, JPEG sequential, WebP still (feature-enabled).
+//! subset of Pillow's accepted inputs, not a drop-in replacement: PNG is non-interlaced (8-bit or packed grayscale/indexed), JPEG sequential, WebP still (feature-enabled).
 use crate::png::Image;
 use crate::{jpeg, png, webp};
 

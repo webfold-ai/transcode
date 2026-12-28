@@ -7,7 +7,7 @@
 // LZ77 with hash chains + fixed Huffman), the zlib wrapper (Adler-32), PNG
 // chunk parsing/writing (CRC-32), and all five scanline filters.
 //
-// Scope: 8-bit channel depth, non-interlaced. Decodes color types
+// Scope: 8-bit channel depth plus packed 1/2/4-bit grayscale/indexed samples, non-interlaced. Decodes color types
 // 0 (grayscale), 2 (RGB), 3 (palette), 4 (gray+alpha), 6 (RGBA). Encodes
 // 2 (RGB) and 6 (RGBA). Output is canonical 8-bit RGBA in `Image::pixels`.
 //
@@ -671,13 +671,13 @@ fn be32(b: &[u8]) -> u32 {
 }
 
 /// Decode a PNG byte stream into 8-bit RGBA. Supports color types 0/2/3/4/6,
-/// 8-bit depth, non-interlaced.
+/// 8-bit depth, or packed 1/2/4-bit grayscale and indexed color; non-interlaced.
 pub fn decode(data: &[u8]) -> Result<Image, String> {
     decode_inner(data, u64::MAX, false)
 }
 
 /// Decode a still PNG with explicit input and pixel budgets, before inflation.
-/// The supported image subset remains 8-bit, non-interlaced.
+/// The supported subset is non-interlaced, with 8-bit samples or packed 1/2/4-bit grayscale/indexed color.
 pub fn decode_bounded(
     data: &[u8],
     max_input_bytes: usize,
@@ -755,8 +755,11 @@ fn decode_inner(data: &[u8], max_pixels: u64, still_only: bool) -> Result<Image,
     if u64::from(width) * u64::from(height) > max_pixels {
         return Err("PNG: pixel budget exceeded".into());
     }
-    if bit_depth != 8 {
-        return Err(format!("PNG: only 8-bit depth supported (got {bit_depth})"));
+    let packed = matches!(bit_depth, 1 | 2 | 4) && matches!(color_type, 0 | 3);
+    if bit_depth != 8 && !packed {
+        return Err(format!(
+            "PNG: unsupported bit depth {bit_depth} for color type {color_type}"
+        ));
     }
     if interlace != 0 {
         return Err("PNG: interlaced images not supported".into());
@@ -773,10 +776,15 @@ fn decode_inner(data: &[u8], max_pixels: u64, still_only: bool) -> Result<Image,
         6 => 4,      // RGBA
         _ => return Err(format!("PNG: unsupported color type {color_type}")),
     };
-    let bpp = channels; // 8-bit depth → channels == bytes/pixel
+    let bits_per_pixel = channels * usize::from(bit_depth);
+    // Filtering uses the byte distance, rounded up, not the packed pixel count.
+    let bpp = bits_per_pixel.div_ceil(8);
     let w = width as usize;
     let h = height as usize;
-    let stride = w.checked_mul(bpp).ok_or("PNG: dimension overflow")?;
+    let stride = w
+        .checked_mul(bits_per_pixel)
+        .ok_or("PNG: dimension overflow")?
+        .div_ceil(8);
     let expected = stride
         .checked_add(1)
         .and_then(|n| n.checked_mul(h))
@@ -809,8 +817,32 @@ fn decode_inner(data: &[u8], max_pixels: u64, still_only: bool) -> Result<Image,
     // Expand to RGBA8.
     let mut pixels = vec![0u8; rgba_len];
     for p in 0..w * h {
-        let src = &unfiltered[p * bpp..p * bpp + bpp];
         let dst = &mut pixels[p * 4..p * 4 + 4];
+        if packed {
+            let shift = 8 - usize::from(bit_depth) - (p % w * usize::from(bit_depth)) % 8;
+            let byte = unfiltered[p / w * stride + (p % w * usize::from(bit_depth)) / 8];
+            let mask = (1u8 << bit_depth) - 1;
+            let sample = (byte >> shift) & mask;
+            if color_type == 0 {
+                let gray = (u16::from(sample) * 255 / u16::from(mask)) as u8;
+                let alpha = if trns.len() == 2
+                    && u16::from(sample) == u16::from_be_bytes([trns[0], trns[1]])
+                {
+                    0
+                } else {
+                    255
+                };
+                dst.copy_from_slice(&[gray, gray, gray, alpha]);
+            } else {
+                let index = usize::from(sample);
+                let rgb = palette
+                    .get(index)
+                    .ok_or("PNG: palette index out of range")?;
+                dst.copy_from_slice(&[rgb[0], rgb[1], rgb[2], *trns.get(index).unwrap_or(&255)]);
+            }
+            continue;
+        }
+        let src = &unfiltered[p * bpp..p * bpp + bpp];
         match color_type {
             0 => {
                 dst[0] = src[0];
@@ -1072,5 +1104,75 @@ mod bounded_still_tests {
         write_chunk(&mut bytes, &[b'I', b'E', b'N', b'D'], &[]);
         let im = decode_bounded(&bytes, bytes.len(), 2).unwrap();
         assert_eq!(im.pixels, [10, 20, 30, 0, 11, 20, 30, 255]);
+    }
+}
+
+#[cfg(test)]
+mod packed_sample_tests {
+    use super::*;
+
+    // Two rows deliberately use an odd width, so low bits are row padding,
+    // not pixels in the next row. Independent manually authored sample rows.
+    fn fixture(
+        depth: u8,
+        kind: u8,
+        width: u32,
+        raw: &[u8],
+        palette: &[u8],
+        trns: &[u8],
+    ) -> Vec<u8> {
+        let mut out = SIGNATURE.to_vec();
+        let mut header = Vec::new();
+        header.extend_from_slice(&width.to_be_bytes());
+        header.extend_from_slice(&2u32.to_be_bytes());
+        header.extend_from_slice(&[depth, kind, 0, 0, 0]);
+        write_chunk(&mut out, b"IHDR", &header);
+        if !palette.is_empty() {
+            write_chunk(&mut out, b"PLTE", palette);
+        }
+        if !trns.is_empty() {
+            write_chunk(&mut out, b"tRNS", trns);
+        }
+        write_chunk(&mut out, b"IDAT", &zlib_compress(raw));
+        write_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+    #[test]
+    fn bilevel_rows_and_transparency() {
+        let data = fixture(1, 0, 3, &[0, 0b1010_0000, 0, 0b0100_0000], &[], &[0, 0]);
+        let im = decode_bounded(&data, data.len(), 6).unwrap();
+        assert_eq!(
+            im.pixels
+                .chunks_exact(4)
+                .map(|p| (p[0], p[3]))
+                .collect::<Vec<_>>(),
+            [(255, 255), (0, 0), (255, 255), (0, 0), (255, 255), (0, 0)]
+        );
+    }
+    #[test]
+    fn packed_palette_and_grayscale_scale() {
+        let palette = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
+        let data = fixture(
+            2,
+            3,
+            3,
+            &[0, 0b0001_1000, 0, 0b1110_0100],
+            &palette,
+            &[255, 128, 0],
+        );
+        let im = decode_bounded(&data, data.len(), 6).unwrap();
+        assert_eq!(
+            im.pixels,
+            [
+                255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 255, 255, 255, 255, 0, 0, 255, 0, 0,
+                255, 0, 128
+            ]
+        );
+        let gray = fixture(4, 0, 3, &[0, 0x05, 0xf0, 0, 0x81, 0x30], &[], &[]);
+        let im = decode_bounded(&gray, gray.len(), 6).unwrap();
+        assert_eq!(
+            im.pixels.chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>(),
+            [0, 85, 255, 136, 17, 51]
+        );
     }
 }
