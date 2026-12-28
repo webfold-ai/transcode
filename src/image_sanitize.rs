@@ -1,7 +1,7 @@
 //! Pixel-only still-image sanitizer for local branding assets.
 //!
 //! Does not fetch URLs or retain input bytes/metadata. This is an explicit
-//! subset of Pillow's accepted inputs, not a drop-in replacement: PNG is non-interlaced (8-bit or packed grayscale/indexed), JPEG sequential, WebP still (feature-enabled).
+//! subset of Pillow's accepted inputs, not a drop-in replacement: PNG is non-interlaced (8/16-bit or packed grayscale/indexed), JPEG sequential, WebP still (feature-enabled).
 use crate::png::Image;
 use crate::{jpeg, png, webp};
 
@@ -35,7 +35,10 @@ pub fn sanitize_still(data: &[u8], max_input_bytes: usize) -> Result<(Format, Ve
     let (format, raster) = if data.starts_with(b"\x89PNG\r\n\x1a\n")
         && data.ends_with(b"IEND\xaeB\x60\x82")
     {
-        (Format::Png, png::decode_bounded(data, limit, MAX_PIXELS)?)
+        (
+            Format::Png,
+            png::decode_bounded_for_branding(data, limit, MAX_PIXELS)?,
+        )
     } else if data.starts_with(b"\xff\xd8\xff") && data.ends_with(b"\xff\xd9") {
         (Format::Jpeg, jpeg::decode_bounded(data, limit, MAX_PIXELS)?)
     } else if data.len() >= 12

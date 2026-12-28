@@ -21,7 +21,7 @@ encoder. Round-trip and external-decoder checks are listed in the Verification s
 
 | Format | Decode | Encode | Notes |
 |---|:--:|:--:|---|
-| PNG | RGBA8 | RGBA8 | 8-bit or packed 1/2/4-bit grayscale/indexed, non-interlaced (`src/png.rs`) |
+| PNG | RGBA8 | RGBA8 | 8-bit or packed 1/2/4-bit grayscale/indexed, non-interlaced; bounded entrypoint also admits 16-bit (`src/png.rs`) |
 | JPEG | Baseline | Baseline | Sequential Huffman only. Progressive files return an error (`src/jpeg.rs`) |
 | WebP | Still VP8/VP8L, opt-in | Lossless (VP8L) | Enable `webp-decode` and call `webp::decode_bounded`; existing native encoder output is not compact (`src/webp.rs`) |
 | RIFF WAV | yes | yes | CLI path; 8/16/24/32-bit integer and 32-bit float (ROADMAP.md) |
@@ -37,9 +37,9 @@ encoder. Round-trip and external-decoder checks are listed in the Verification s
 Other modules: `preview` renders a decoded RGBA image as a grayscale text preview
 (`src/preview.rs`).
 
-For untrusted still WebP bytes, explicitly opt in to `webp::decode_bounded(bytes, max_input_bytes, max_pixels)`. The canonical RGBA8 raster carries no metadata and preserves alpha; callers must re-encode pixels to strip file metadata. Encoded input is capped at 25 MiB and decoded pixels at 25 million before materialization (caller limits may be lower). Animation is refused. The decoder internal workspace is not a hard RSS bound; production services must enforce their own isolation and resource budgets. The default dependency graph remains unchanged. Native PNG and JPEG also expose explicit bounded decode entrypoints. PNG inflation uses exact scanline output bounds.
+For untrusted still WebP bytes, explicitly opt in to `webp::decode_bounded(bytes, max_input_bytes, max_pixels)`. The canonical RGBA8 raster carries no metadata and preserves alpha; callers must re-encode pixels to strip file metadata. Encoded input is capped at 25 MiB and decoded pixels at 25 million before materialization (caller limits may be lower). Animation is refused. The decoder internal workspace is not a hard RSS bound; production services must enforce their own isolation and resource budgets. The default dependency graph remains unchanged. Native PNG and JPEG also expose explicit bounded decode entrypoints. PNG inflation uses exact scanline output bounds and in-place unfiltering. The bounded PNG entrypoint projects 16-bit channels to high-byte RGBA8. The branding adapter separately uses saturating 16-bit grayscale conversion for compatibility; source-precision color-key alpha is preserved in both.
 
-The opt-in `image_sanitize::sanitize_still` and local `sanitize_still` example redraw image pixels into the original PNG/JPEG/WebP format, with no URL, no upscale, 2 MiB source, 25 million pixels, and 512-pixel maximum side. Resizing uses premultiplied-alpha area averaging; WebP uses the pinned Rust lossless predictor rather than the default literal stream. This accepts only the stated native subset (no progressive JPEG, 16-bit or interlaced PNG, or animation); not a replacement for a fully featured image library or a production upload service. Same-format and alpha behavior are separate from byte size and compression quality. Decoder workspace isolation remains an application responsibility.
+The opt-in `image_sanitize::sanitize_still` and local `sanitize_still` example redraw image pixels into the original PNG/JPEG/WebP format, with no URL, no upscale, 2 MiB source, 25 million pixels, and 512-pixel maximum side. Resizing uses premultiplied-alpha area averaging; WebP uses the pinned Rust lossless predictor rather than the default literal stream. This accepts only the stated native subset (no progressive JPEG, interlaced PNG, or animation); not a replacement for a fully featured image library or a production upload service. Same-format and alpha behavior are separate from byte size and compression quality. Decoder workspace isolation remains an application responsibility.
 
 ## Patents and licensing
 

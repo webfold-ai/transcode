@@ -601,21 +601,25 @@ fn unfilter(filter: u8, line: &mut [u8], prev: &[u8], bpp: usize) -> Result<(), 
         }
         2 => {
             for i in 0..len {
-                line[i] = line[i].wrapping_add(prev[i]);
+                line[i] = line[i].wrapping_add(prev.get(i).copied().unwrap_or(0));
             }
         }
         3 => {
             for i in 0..len {
                 let a = if i >= bpp { line[i - bpp] as u32 } else { 0 };
-                let b = prev[i] as u32;
+                let b = prev.get(i).copied().unwrap_or(0) as u32;
                 line[i] = line[i].wrapping_add(((a + b) / 2) as u8);
             }
         }
         4 => {
             for i in 0..len {
                 let a = if i >= bpp { line[i - bpp] as i32 } else { 0 };
-                let b = prev[i] as i32;
-                let c = if i >= bpp { prev[i - bpp] as i32 } else { 0 };
+                let b = prev.get(i).copied().unwrap_or(0) as i32;
+                let c = if i >= bpp {
+                    prev.get(i - bpp).copied().unwrap_or(0) as i32
+                } else {
+                    0
+                };
                 line[i] = line[i].wrapping_add(paeth(a, b, c) as u8);
             }
         }
@@ -673,11 +677,12 @@ fn be32(b: &[u8]) -> u32 {
 /// Decode a PNG byte stream into 8-bit RGBA. Supports color types 0/2/3/4/6,
 /// 8-bit depth, or packed 1/2/4-bit grayscale and indexed color; non-interlaced.
 pub fn decode(data: &[u8]) -> Result<Image, String> {
-    decode_inner(data, u64::MAX, false)
+    decode_inner(data, u64::MAX, false, false)
 }
 
 /// Decode a still PNG with explicit input and pixel budgets, before inflation.
-/// The supported subset is non-interlaced, with 8-bit samples or packed 1/2/4-bit grayscale/indexed color.
+/// Non-interlaced: 8/16-bit samples or packed 1/2/4-bit grayscale/indexed color.
+/// Sixteen-bit channels are projected to their high byte in canonical RGBA8.
 pub fn decode_bounded(
     data: &[u8],
     max_input_bytes: usize,
@@ -686,10 +691,29 @@ pub fn decode_bounded(
     if data.len() > max_input_bytes || max_pixels == 0 {
         return Err("PNG: input budget exceeded".into());
     }
-    decode_inner(data, max_pixels.min(25_000_000), true)
+    decode_inner(data, max_pixels.min(25_000_000), true, false)
 }
 
-fn decode_inner(data: &[u8], max_pixels: u64, still_only: bool) -> Result<Image, String> {
+/// Bounded branding projection matches the established grayscale I;16 -> RGB
+/// saturation convention. Other channels use their high byte. Color-key alpha
+/// is preserved at full source precision, not discarded during conversion.
+pub(crate) fn decode_bounded_for_branding(
+    data: &[u8],
+    max_input_bytes: usize,
+    max_pixels: u64,
+) -> Result<Image, String> {
+    if data.len() > max_input_bytes || max_pixels == 0 {
+        return Err("PNG: input budget exceeded".into());
+    }
+    decode_inner(data, max_pixels.min(25_000_000), true, true)
+}
+
+fn decode_inner(
+    data: &[u8],
+    max_pixels: u64,
+    still_only: bool,
+    saturate_gray16: bool,
+) -> Result<Image, String> {
     if data.len() < 8 || data[..8] != SIGNATURE {
         return Err("PNG: bad signature".into());
     }
@@ -756,7 +780,9 @@ fn decode_inner(data: &[u8], max_pixels: u64, still_only: bool) -> Result<Image,
         return Err("PNG: pixel budget exceeded".into());
     }
     let packed = matches!(bit_depth, 1 | 2 | 4) && matches!(color_type, 0 | 3);
-    if bit_depth != 8 && !packed {
+    // Wider samples are admitted only by the explicit bounded entrypoint.
+    let wide = still_only && bit_depth == 16 && matches!(color_type, 0 | 2 | 4 | 6);
+    if bit_depth != 8 && !packed && !wide {
         return Err(format!(
             "PNG: unsupported bit depth {bit_depth} for color type {color_type}"
         ));
@@ -793,7 +819,7 @@ fn decode_inner(data: &[u8], max_pixels: u64, still_only: bool) -> Result<Image,
         .checked_mul(h)
         .and_then(|n| n.checked_mul(4))
         .ok_or("PNG: raster length overflow")?;
-    let raw = zlib_decompress(&idat, expected)?;
+    let mut raw = zlib_decompress(&idat, expected)?;
     if raw.len() != expected {
         return Err(format!(
             "PNG: decompressed size {} != expected {}",
@@ -802,25 +828,32 @@ fn decode_inner(data: &[u8], max_pixels: u64, still_only: bool) -> Result<Image,
         ));
     }
 
-    // Unfilter into a tightly-packed buffer of `channels`-byte pixels.
-    let mut unfiltered = vec![0u8; stride * h];
-    let mut prev = vec![0u8; stride];
+    // Unfilter scanlines in place in the exact inflated raster. This avoids a
+    // second complete raw sample allocation, particularly for 16-bit RGBA.
     for y in 0..h {
-        let in_off = y * (stride + 1);
-        let filter = raw[in_off];
-        let line = &mut unfiltered[y * stride..(y + 1) * stride];
-        line.copy_from_slice(&raw[in_off + 1..in_off + 1 + stride]);
-        unfilter(filter, line, &prev, bpp)?;
-        prev.copy_from_slice(line);
+        let off = y * (stride + 1);
+        let (before, current) = raw.split_at_mut(off);
+        let filter = current[0];
+        let previous = if y == 0 {
+            &[][..]
+        } else {
+            &before[off - stride..off]
+        };
+        unfilter(filter, &mut current[1..stride + 1], previous, bpp)?;
     }
 
     // Expand to RGBA8.
-    let mut pixels = vec![0u8; rgba_len];
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(rgba_len)
+        .map_err(|_| "PNG: raster allocation refused")?;
+    pixels.resize(rgba_len, 0);
     for p in 0..w * h {
         let dst = &mut pixels[p * 4..p * 4 + 4];
+        let row = &raw[p / w * (stride + 1) + 1..][..stride];
         if packed {
             let shift = 8 - usize::from(bit_depth) - (p % w * usize::from(bit_depth)) % 8;
-            let byte = unfiltered[p / w * stride + (p % w * usize::from(bit_depth)) / 8];
+            let byte = row[(p % w * usize::from(bit_depth)) / 8];
             let mask = (1u8 << bit_depth) - 1;
             let sample = (byte >> shift) & mask;
             if color_type == 0 {
@@ -842,7 +875,42 @@ fn decode_inner(data: &[u8], max_pixels: u64, still_only: bool) -> Result<Image,
             }
             continue;
         }
-        let src = &unfiltered[p * bpp..p * bpp + bpp];
+        let src = &row[(p % w) * bpp..][..bpp];
+        if wide {
+            let sample = |c: usize| u16::from_be_bytes([src[c * 2], src[c * 2 + 1]]);
+            let key = |c: usize| u16::from_be_bytes([trns[c * 2], trns[c * 2 + 1]]);
+            let hi = |c: usize| (sample(c) >> 8) as u8;
+            match color_type {
+                0 => {
+                    let g = if saturate_gray16 {
+                        sample(0).min(255) as u8
+                    } else {
+                        hi(0)
+                    };
+                    let a = if trns.len() == 2 && key(0) == sample(0) {
+                        0
+                    } else {
+                        255
+                    };
+                    dst.copy_from_slice(&[g, g, g, a]);
+                }
+                2 => {
+                    let a = if trns.len() == 6 && (0..3).all(|c| key(c) == sample(c)) {
+                        0
+                    } else {
+                        255
+                    };
+                    dst.copy_from_slice(&[hi(0), hi(1), hi(2), a]);
+                }
+                4 => {
+                    let g = hi(0);
+                    dst.copy_from_slice(&[g, g, g, hi(1)]);
+                }
+                6 => dst.copy_from_slice(&[hi(0), hi(1), hi(2), hi(3)]),
+                _ => unreachable!(),
+            }
+            continue;
+        }
         match color_type {
             0 => {
                 dst[0] = src[0];
@@ -1173,6 +1241,83 @@ mod packed_sample_tests {
         assert_eq!(
             im.pixels.chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>(),
             [0, 85, 255, 136, 17, 51]
+        );
+    }
+}
+
+#[cfg(test)]
+mod wide_sample_tests {
+    use super::*;
+
+    fn fixture(kind: u8, samples: &[u16], trns: &[u16], filter: u8) -> Vec<u8> {
+        let channels = match kind {
+            0 => 1,
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => unreachable!(),
+        };
+        let width = samples.len() / channels;
+        let mut out = SIGNATURE.to_vec();
+        let mut header = Vec::new();
+        header.extend_from_slice(&(width as u32).to_be_bytes());
+        header.extend_from_slice(&1u32.to_be_bytes());
+        header.extend_from_slice(&[16, kind, 0, 0, 0]);
+        write_chunk(&mut out, b"IHDR", &header);
+        if !trns.is_empty() {
+            let bytes: Vec<u8> = trns.iter().flat_map(|v| v.to_be_bytes()).collect();
+            write_chunk(&mut out, b"tRNS", &bytes);
+        }
+        let row: Vec<u8> = samples.iter().flat_map(|v| v.to_be_bytes()).collect();
+        let mut encoded = vec![filter];
+        // First-row Up is identity because its previous row is zero.
+        assert!(matches!(filter, 0 | 2));
+        encoded.extend_from_slice(&row);
+        write_chunk(&mut out, b"IDAT", &zlib_compress(&encoded));
+        write_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn canonical_and_branding_gray16_are_explicitly_distinct() {
+        let data = fixture(0, &[100, 512, 65535], &[], 2);
+        assert_eq!(
+            decode_bounded(&data, data.len(), 3).unwrap().pixels,
+            [0, 0, 0, 255, 2, 2, 2, 255, 255, 255, 255, 255]
+        );
+        assert_eq!(
+            decode_bounded_for_branding(&data, data.len(), 3)
+                .unwrap()
+                .pixels,
+            [100, 100, 100, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+        );
+        assert!(decode_bounded(&data, data.len(), 2).is_err());
+        assert!(decode(&data).is_err()); // default route stays narrow
+    }
+
+    #[test]
+    fn rgb_gray_alpha_rgba_high_bytes_and_exact_full_precision_keys() {
+        let rgb = fixture(
+            2,
+            &[100, 512, 65535, 101, 512, 65535],
+            &[100, 512, 65535],
+            0,
+        );
+        assert_eq!(
+            decode_bounded(&rgb, rgb.len(), 2).unwrap().pixels,
+            [0, 2, 255, 0, 0, 2, 255, 255]
+        );
+        let ga = fixture(4, &[100, 32768, 512, 65535], &[], 0);
+        assert_eq!(
+            decode_bounded_for_branding(&ga, ga.len(), 2)
+                .unwrap()
+                .pixels,
+            [0, 0, 0, 128, 2, 2, 2, 255]
+        );
+        let rgba = fixture(6, &[100, 512, 65535, 32768, 1023, 32768, 256, 1234], &[], 0);
+        assert_eq!(
+            decode_bounded(&rgba, rgba.len(), 2).unwrap().pixels,
+            [0, 2, 255, 128, 3, 128, 1, 4]
         );
     }
 }
