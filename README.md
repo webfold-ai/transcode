@@ -37,9 +37,9 @@ encoder. Round-trip and external-decoder checks are listed in the Verification s
 Other modules: `preview` renders a decoded RGBA image as a grayscale text preview
 (`src/preview.rs`).
 
-For untrusted still WebP bytes, explicitly opt in to `webp::decode_bounded(bytes, max_input_bytes, max_pixels)`. The canonical RGBA8 raster carries no metadata and preserves alpha; callers must re-encode pixels to strip file metadata. Encoded input is capped at 25 MiB and decoded pixels at 25 million before materialization (caller limits may be lower). Animation is refused. The decoder internal workspace is not a hard RSS bound; production services must enforce their own isolation and resource budgets. The default dependency graph remains unchanged. Native PNG and JPEG also expose explicit bounded decode entrypoints. PNG inflation uses exact scanline output bounds and in-place unfiltering. The bounded PNG entrypoint projects 16-bit channels to high-byte RGBA8 and supports Adam7 using seven exact bounded scanline passes, independent per-pass filter history and a single output raster. The branding adapter separately uses saturating 16-bit grayscale conversion for compatibility; source-precision color-key alpha is preserved in both.
+For untrusted still WebP bytes, explicitly opt in to `webp::decode_bounded(bytes, max_input_bytes, max_pixels)`. The canonical RGBA8 raster carries no metadata and preserves alpha; callers must re-encode pixels to strip file metadata. Encoded input is capped at 25 MiB and decoded pixels at 25 million before materialization (caller limits may be lower). The still decoder refuses animation. A separate bounded first-frame policy is available for branding. The decoder internal workspace is not a hard RSS bound; production services must enforce their own isolation and resource budgets. The default dependency graph remains unchanged. Native PNG and JPEG also expose explicit bounded decode entrypoints. PNG inflation uses exact scanline output bounds and in-place unfiltering. The bounded PNG entrypoint projects 16-bit channels to high-byte RGBA8 and supports Adam7 using seven exact bounded scanline passes, independent per-pass filter history and a single output raster. The branding adapter separately uses saturating 16-bit grayscale conversion for compatibility; source-precision color-key alpha is preserved in both.
 
-The opt-in `image_sanitize::sanitize_still` and local `sanitize_still` example redraw image pixels into the original PNG/JPEG/WebP format, with no URL, no upscale, 2 MiB source, 25 million pixels, and 512-pixel maximum side. Resizing uses premultiplied-alpha area averaging; WebP uses the pinned Rust lossless predictor rather than the default literal stream. This accepts only the stated native subset (progressive JPEG requires a separate feature; animation is not admitted); not a replacement for a fully featured image library or a production upload service. Same-format and alpha behavior are separate from byte size and compression quality. Decoder workspace isolation remains an application responsibility. The optional progressive JPEG path uses pinned zune-jpeg/zune-core with strict decoding, no unsafe/SIMD features, dimension and scan limits. It is invoked by the sanitizer only after the native codec identifies and refuses a progressive frame, never after unrelated decode errors.
+The opt-in `image_sanitize::sanitize_still` and local `sanitize_still` example redraw image pixels into the original PNG/JPEG/WebP format, with no URL, no upscale, 2 MiB source, 25 million pixels, and 512-pixel maximum side. Resizing uses premultiplied-alpha area averaging; WebP uses the pinned Rust lossless predictor rather than the default literal stream. This accepts only the stated native subset (progressive JPEG requires a separate feature; APNG remains unqualified); not a replacement for a fully featured image library or a production upload service. Same-format and alpha behavior are separate from byte size and compression quality. Decoder workspace isolation remains an application responsibility. For the explicit first-frame branding policy, call `image_sanitize::sanitize_first_frame`: animated WebP canvas and every frame header are checked (2 MiB source, 25M canvas pixels, at most 128 frames and 1024 top-level chunks, aggregate declared frame area at most four times the pixel cap). Only the qualified first frame payload is decoded by the existing bounded still codec and placed into a fresh RGB/transparent-black canvas. No later frame is decoded and no metadata is retained; disposal is irrelevant to first-frame output. The still-only entrypoint continues to refuse animation. APNG remains outside the local sanitizer subset. The optional progressive JPEG path uses pinned zune-jpeg/zune-core with strict decoding, no unsafe/SIMD features, dimension and scan limits. It is invoked by the sanitizer only after the native codec identifies and refuses a progressive frame, never after unrelated decode errors.
 
 ## Patents and licensing
 
@@ -118,6 +118,33 @@ transcode --bench 10          # time each operation on a synthetic signal
 `src/main.rs` also has flags for individual codec stages (`--from-flac`, `--to-aac`,
 `--from-mp3`, `--png-to-mp4`, and others). Most are self-tests for one stage of one codec.
 
+## Local branding invocation (opt-in)
+
+Build the separate process with:
+
+```sh
+cargo build --release --locked --features webp-decode,jpeg-progressive --bin transcode-branding-sanitize
+```
+
+Invoke a fixed, release-pinned binary with argv `logo` (2 MiB source) or
+`avatar` (512 KiB source). Send the original image bytes to stdin and close
+it; do not provide URLs, file locations, credentials, MIME guesses, or shell
+strings. It returns the same-format sanitized still image as binary stdout,
+at most 2 MiB, only on exit 0. Exit 2 is input/format/limit refusal, 64 is
+incorrect invocation, and other nonzero exits are process/I/O failure. Refusal
+returns no image payload and does not include the original bytes or metadata.
+No output is usable unless process exit is successful and the caller verifies
+the binary framing, expected MIME, and output limit. The existing caller's
+authentication, membership, private storage, source admission and request body
+limits remain separate, unchanged responsibilities.
+
+The caller must also impose an external execution deadline, process memory
+limit, bounded concurrency and stdout size, and use a no-network sandbox.
+The native codec's byte, pixel and scan/frame admission checks are not a
+hard process RSS guarantee. Do not automatically retry a rejected or failed
+decode through a broader decoder. The binary is source-qualified locally;
+it is not a deployment or a claim of complete third-party decoder parity.
+
 ## Verification
 
 - Unit tests in `src/` cover the entropy coders, transforms and container writers.
@@ -136,7 +163,7 @@ from a synthetic tone. Read that file before quoting any number.
 ## Scope and non-goals
 
 - It is not a conformance-tested or vendor-licensed codec product.
-- Animated WebP, lossy WebP encoding, Opus decoding and H.264 or AV1 decoding are not supported (see the table).
+- Animated WebP playback (first-frame only), lossy WebP encoding, Opus decoding and H.264 or AV1 decoding are not supported (see the table).
 - AV1 and H.264 encoders are limited, as described in the table.
 - Fuzz coverage is short runs only. No long campaign has been done.
 - Performance numbers in [BENCHMARKS.md](BENCHMARKS.md) come from one machine and a mostly synthetic signal.

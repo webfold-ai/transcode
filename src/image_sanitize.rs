@@ -28,6 +28,23 @@ impl Format {
 /// Admit by format framing, never external MIME. A strict still decoder
 /// additionally verifies supported structure; no original bytes are forwarded.
 pub fn sanitize_still(data: &[u8], max_input_bytes: usize) -> Result<(Format, Vec<u8>), String> {
+    sanitize_image(data, max_input_bytes, false)
+}
+
+/// Branding-compatible first-frame policy, explicitly enabled for animated WebP.
+/// Non-animated images follow the same bounded redraw path; APNG is still refused.
+pub fn sanitize_first_frame(
+    data: &[u8],
+    max_input_bytes: usize,
+) -> Result<(Format, Vec<u8>), String> {
+    sanitize_image(data, max_input_bytes, true)
+}
+
+fn sanitize_image(
+    data: &[u8],
+    max_input_bytes: usize,
+    first_frame: bool,
+) -> Result<(Format, Vec<u8>), String> {
     let limit = max_input_bytes.min(MAX_INPUT_BYTES);
     if data.is_empty() || data.len() > limit {
         return Err("image: input byte budget exceeded".into());
@@ -46,7 +63,17 @@ pub fn sanitize_still(data: &[u8], max_input_bytes: usize) -> Result<(Format, Ve
         && &data[8..12] == b"WEBP"
         && u64::from(u32::from_le_bytes(data[4..8].try_into().unwrap())) + 8 == data.len() as u64
     {
-        (Format::Webp, webp::decode_bounded(data, limit, MAX_PIXELS)?)
+        (
+            Format::Webp,
+            if first_frame
+                && data.get(12..16) == Some(b"VP8X")
+                && data.get(20).is_some_and(|f| f & 2 != 0)
+            {
+                webp::decode_first_frame_bounded(data, limit, MAX_PIXELS)?
+            } else {
+                webp::decode_bounded(data, limit, MAX_PIXELS)?
+            },
+        )
     } else {
         return Err("image: unsupported type or incomplete framing".into());
     };
