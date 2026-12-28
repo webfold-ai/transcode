@@ -8,7 +8,7 @@ Rust code that decodes and encodes audio, image and video formats (PNG, JPEG, FL
 
 ## Status
 
-0.1.0, pre-release. There is no release yet; use it from git. Some formats work in both directions and others are partial or encode-only. The table under "What works today" and [ROADMAP.md](ROADMAP.md) are the authoritative status. Nothing here claims conformance with a specification beyond what the tests check. The library uses only `std`: no ffmpeg, libpng, libjpeg, zlib or other C libraries at runtime.
+0.1.0, pre-release. There is no release yet; use it from git. Some formats work in both directions and others are partial or encode-only. The table under "What works today" and [ROADMAP.md](ROADMAP.md) are the authoritative status. Nothing here claims conformance with a specification beyond what the tests check. The library uses only `std` by default: no ffmpeg, libpng, libjpeg, zlib or other C libraries at runtime. The optional `webp-decode` feature enables an existing independently verified pure-Rust decoder.
 
 ## What it does
 
@@ -23,7 +23,7 @@ encoder. Round-trip and external-decoder checks are listed in the Verification s
 |---|:--:|:--:|---|
 | PNG | RGBA8 | RGBA8 | 8-bit, non-interlaced only (`src/png.rs`) |
 | JPEG | Baseline | Baseline | Sequential Huffman only. Progressive files return an error (`src/jpeg.rs`) |
-| WebP | - | Lossless (VP8L) | Encoder output has no predictive transforms or colour cache, so files are large (`src/webp.rs`) |
+| WebP | Still VP8/VP8L, opt-in | Lossless (VP8L) | Enable `webp-decode` and call `webp::decode_bounded`; existing native encoder output is not compact (`src/webp.rs`) |
 | RIFF WAV | yes | yes | CLI path; 8/16/24/32-bit integer and 32-bit float (ROADMAP.md) |
 | FLAC | yes | yes | Standard `.flac` output (ROADMAP.md) |
 | SLAC | yes | yes | This crate's own lossless container (ROADMAP.md) |
@@ -36,6 +36,8 @@ encoder. Round-trip and external-decoder checks are listed in the Verification s
 
 Other modules: `preview` renders a decoded RGBA image as a grayscale text preview
 (`src/preview.rs`).
+
+For untrusted still WebP bytes, explicitly opt in to `webp::decode_bounded(bytes, max_input_bytes, max_pixels)`. The canonical RGBA8 raster carries no metadata and preserves alpha; callers must re-encode pixels to strip file metadata. Encoded input is capped at 25 MiB and decoded pixels at 25 million before materialization (caller limits may be lower). Animation is refused. The decoder internal workspace is not a hard RSS bound; production services must enforce their own isolation and resource budgets. The default PNG/JPEG preview route and default dependency graph are unchanged.
 
 ## Patents and licensing
 
@@ -132,7 +134,7 @@ from a synthetic tone. Read that file before quoting any number.
 ## Scope and non-goals
 
 - It is not a conformance-tested or vendor-licensed codec product.
-- Progressive JPEG, interlaced PNG, WebP decoding, lossy WebP, Opus decoding and H.264 or AV1 decoding are not supported (see the table).
+- Progressive JPEG, interlaced PNG, animated WebP, lossy WebP encoding, Opus decoding and H.264 or AV1 decoding are not supported (see the table).
 - AV1 and H.264 encoders are limited, as described in the table.
 - Fuzz coverage is short runs only. No long campaign has been done.
 - Performance numbers in [BENCHMARKS.md](BENCHMARKS.md) come from one machine and a mostly synthetic signal.

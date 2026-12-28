@@ -5,7 +5,7 @@
 //! pixel costs about four bytes before the RIFF wrapper. Entropy coding (per-image prefix
 //! codes, transforms, colour cache) is the next step if output size matters.
 //!
-//! Lossy WebP (VP8) is not implemented.
+//! Lossy encoding is not implemented. An opt-in decoder supports still lossy and lossless WebP.
 
 /// Encode `pixels` (RGBA8, row-major, `width * height * 4` bytes) as a lossless WebP file.
 pub fn encode(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, String> {
@@ -175,5 +175,185 @@ mod tests {
     fn rejects_bad_dimensions_and_buffer_sizes() {
         assert!(encode(0, 1, &[]).is_err());
         assert!(encode(2, 2, &[0; 4]).is_err());
+    }
+}
+
+/// Decode one still WebP image into the crate's canonical RGBA8 raster.
+///
+/// Opt-in: the default sovereign encoder and PNG/JPEG preview path do not
+/// acquire a new dependency. Both lossless VP8L and lossy VP8 are supported
+/// by the existing independent Rust WebP decoder when this feature is on.
+/// Metadata is not returned. Animated images are refused rather than silently
+/// taking one frame. The input-byte and pixel budgets are checked before image
+/// materialization; the decoder's internal workspace is not an RSS guarantee.
+/// Callers may set stricter limits (maximum 25 MiB encoded, 25 million pixels).
+#[cfg(feature = "webp-decode")]
+pub fn decode_bounded(
+    data: &[u8],
+    max_input_bytes: usize,
+    max_pixels: u64,
+) -> Result<crate::png::Image, String> {
+    use std::io::Cursor;
+
+    const INPUT_LIMIT: usize = 25 * 1024 * 1024;
+    const PIXEL_LIMIT: u64 = 25_000_000;
+    if max_input_bytes == 0 || max_pixels == 0 || data.len() > max_input_bytes.min(INPUT_LIMIT) {
+        return Err("webp: input budget exceeded".into());
+    }
+    let mut decoder =
+        image_webp::WebPDecoder::new(Cursor::new(data)).map_err(|_| "webp: invalid header")?;
+    if decoder.is_animated() {
+        return Err("webp: animated input is unsupported".into());
+    }
+    let (width, height) = decoder.dimensions();
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 || pixels > max_pixels.min(PIXEL_LIMIT) {
+        return Err("webp: pixel budget exceeded".into());
+    }
+    let size = usize::try_from(pixels)
+        .ok()
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("webp: raster length overflow")?;
+    let has_alpha = decoder.has_alpha();
+    let input_size = if has_alpha { size } else { size / 4 * 3 };
+    if decoder.output_buffer_size() != Some(input_size) {
+        return Err("webp: inconsistent raster length".into());
+    }
+    decoder.set_memory_limit(size);
+    // Reserve the final RGBA length once; RGB is expanded backwards in place.
+    let mut raster = Vec::new();
+    raster
+        .try_reserve_exact(size)
+        .map_err(|_| "webp: allocation refused")?;
+    raster.resize(input_size, 0);
+    decoder
+        .read_image(&mut raster)
+        .map_err(|_| "webp: invalid raster")?;
+    if !has_alpha {
+        raster.resize(size, 0);
+        for i in (0..size / 4).rev() {
+            let rgb = [raster[3 * i], raster[3 * i + 1], raster[3 * i + 2], 255];
+            raster[4 * i..4 * i + 4].copy_from_slice(&rgb);
+        }
+    }
+    Ok(crate::png::Image {
+        width,
+        height,
+        pixels: raster,
+    })
+}
+
+#[cfg(all(test, feature = "webp-decode"))]
+mod bounded_decode_tests {
+    use super::{decode_bounded, encode};
+    use image_webp::{ColorType, WebPDecoder, WebPEncoder};
+    use std::io::Cursor;
+
+    #[test]
+    fn native_encoder_rgba_roundtrip_and_exact_admission_limits() {
+        let pixels = [
+            10, 20, 30, 40, 50, 60, 70, 255, 80, 90, 100, 0, 110, 120, 130, 128,
+        ];
+        let bytes = encode(2, 2, &pixels).unwrap();
+        let image = decode_bounded(&bytes, bytes.len(), 4).unwrap();
+        assert_eq!((image.width, image.height), (2, 2));
+        assert_eq!(image.pixels, pixels);
+        assert!(decode_bounded(&bytes, bytes.len() - 1, 4).is_err());
+        assert!(decode_bounded(&bytes, bytes.len(), 3).is_err());
+        assert!(decode_bounded(&bytes, bytes.len(), 0).is_err());
+        assert!(decode_bounded(b"not an image", 1024, 25).is_err());
+    }
+
+    #[test]
+    fn external_lossless_rgb_expands_and_metadata_is_not_reencoded() {
+        let rgb = [12, 34, 56, 70, 80, 90, 100, 110, 120, 200, 210, 220];
+        let mut bytes = Vec::new();
+        let mut encoder = WebPEncoder::new(&mut bytes);
+        encoder.set_xmp_metadata(b"synthetic metadata".to_vec());
+        encoder.encode(&rgb, 2, 2, ColorType::Rgb8).unwrap();
+        let mut original = WebPDecoder::new(Cursor::new(&bytes)).unwrap();
+        assert_eq!(
+            original.xmp_metadata().unwrap().as_deref(),
+            Some(b"synthetic metadata".as_slice())
+        );
+        assert!(!original.has_alpha());
+        let image = decode_bounded(&bytes, bytes.len(), 4).unwrap();
+        assert_eq!(
+            image.pixels,
+            [12, 34, 56, 255, 70, 80, 90, 255, 100, 110, 120, 255, 200, 210, 220, 255]
+        );
+        let output = encode(image.width, image.height, &image.pixels).unwrap();
+        let mut cleaned = WebPDecoder::new(Cursor::new(&output)).unwrap();
+        assert_eq!(cleaned.xmp_metadata().unwrap(), None);
+        assert_eq!(cleaned.exif_metadata().unwrap(), None);
+        assert_eq!(cleaned.icc_profile().unwrap(), None);
+        assert_eq!(
+            decode_bounded(&output, output.len(), 4).unwrap().pixels,
+            image.pixels
+        );
+    }
+
+    // Independently encoded synthetic uniform RGB, 4x3, VP8 quality 90.
+    #[test]
+    fn independent_lossy_vp8_rgb_is_decoded() {
+        let bytes = [
+            82, 73, 70, 70, 60, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32, 48, 0, 0, 0, 240, 1, 0,
+            157, 1, 42, 4, 0, 3, 0, 0, 192, 18, 37, 152, 2, 116, 186, 1, 248, 0, 4, 200, 0, 0, 254,
+            218, 38, 255, 234, 208, 249, 192, 126, 90, 31, 185, 247, 255, 59, 6, 196, 187, 94, 0,
+            0, 0, 0,
+        ];
+        let image = decode_bounded(&bytes, bytes.len(), 12).unwrap();
+        assert_eq!((image.width, image.height), (4, 3));
+        assert_eq!(image.pixels.len(), 48);
+        for pixel in image.pixels.chunks_exact(4) {
+            assert!(pixel[0].abs_diff(90) <= 2);
+            assert!(pixel[1].abs_diff(130) <= 2);
+            assert!(pixel[2].abs_diff(180) <= 2);
+            assert_eq!(pixel[3], 255);
+        }
+    }
+
+    // Independently encoded uniform RGB with a nonuniform lossless alpha plane.
+    #[test]
+    fn independent_lossy_vp8_with_alpha_retains_exact_alpha() {
+        let bytes = [
+            82, 73, 70, 70, 100, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 16, 0, 0, 0,
+            3, 0, 0, 2, 0, 0, 65, 76, 80, 72, 13, 0, 0, 0, 0, 0, 32, 64, 96, 128, 160, 200, 220,
+            240, 255, 60, 180, 0, 86, 80, 56, 32, 48, 0, 0, 0, 240, 1, 0, 157, 1, 42, 4, 0, 3, 0,
+            0, 192, 18, 37, 152, 2, 116, 186, 1, 248, 0, 4, 200, 0, 0, 254, 218, 38, 255, 234, 208,
+            249, 192, 126, 90, 31, 185, 247, 255, 59, 6, 196, 187, 94, 0, 0, 0, 0,
+        ];
+        let image = decode_bounded(&bytes, bytes.len(), 12).unwrap();
+        assert_eq!((image.width, image.height), (4, 3));
+        assert_eq!(
+            image
+                .pixels
+                .chunks_exact(4)
+                .map(|p| p[3])
+                .collect::<Vec<_>>(),
+            [0, 32, 64, 96, 128, 160, 200, 220, 240, 255, 60, 180]
+        );
+        let clean = encode(image.width, image.height, &image.pixels).unwrap();
+        assert_eq!(
+            decode_bounded(&clean, clean.len(), 12).unwrap().pixels,
+            image.pixels
+        );
+    }
+
+    // Independently encoded synthetic two-frame, 2x2 red/blue animation.
+    #[test]
+    fn refuses_animation_without_silently_selecting_one_frame() {
+        let bytes = [
+            82, 73, 70, 70, 132, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 2, 0, 0, 0,
+            1, 0, 0, 1, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65, 78, 77, 70, 40, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 100, 0, 0, 2, 86, 80, 56, 76, 15, 0, 0, 0,
+            47, 1, 64, 0, 0, 7, 16, 253, 143, 254, 7, 34, 162, 255, 1, 0, 65, 78, 77, 70, 40, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 100, 0, 0, 0, 86, 80, 56, 76, 15, 0, 0, 0, 47,
+            1, 64, 0, 0, 7, 16, 209, 255, 254, 7, 34, 162, 255, 1, 0,
+        ];
+        assert_eq!(
+            decode_bounded(&bytes, bytes.len(), 4).err().as_deref(),
+            Some("webp: animated input is unsupported")
+        );
     }
 }
