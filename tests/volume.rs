@@ -142,3 +142,84 @@ fn direction_vectors_in_storage_order() {
         assert!(nrrd(data(s).as_bytes(), 2).unwrap().nrrd_space().is_err());
     }
 }
+
+#[test]
+fn mrc_sections() {
+    use transcode::scientific::mrc;
+    // mrcfile 1.5.4, int16 arange(24).reshape((4,2,3)), YZX storage.
+    let bytes = include_bytes!("volume/stack.mrc");
+    let v = mrc(bytes, 24).unwrap();
+    assert_eq!(v.dimensions(), [3, 2, 4]);
+    assert_eq!(v.section(1).unwrap().samples, [6., 7., 8., 9., 10., 11.]);
+    assert_eq!(v.origin, [0., 0., 10.]);
+    assert_eq!(v.grid_xyz([1, 2, 3]), [3, -1, 2]);
+    assert!(v.section(4).is_err());
+    assert!(mrc(bytes, 23).is_err());
+    assert!(mrc(&bytes[..bytes.len() - 1], 24).is_err());
+    let mut swapped = bytes.to_vec();
+    for field in swapped[..208].chunks_exact_mut(4) {
+        field.reverse()
+    }
+    for b in swapped[1024..].chunks_exact_mut(2) {
+        b.reverse()
+    }
+    swapped[212..214].fill(17);
+    assert_eq!(
+        mrc(&swapped, 24).unwrap().section(2).unwrap(),
+        v.section(2).unwrap()
+    );
+    for i in [0, 12, 64, 92, 208, 212] {
+        let mut bad = bytes.to_vec();
+        bad[i] = 99;
+        assert!(mrc(&bad, 24).is_err());
+    }
+}
+#[test]
+fn fits_hdu() {
+    use transcode::scientific::{fits, fits_slice};
+    // Astropy 8.0.3, empty primary, binary table then scaled int16 4D image.
+    let bytes = include_bytes!("volume/stack.fits");
+    let p = fits_slice(bytes, 2, 3, 24).unwrap();
+    assert_eq!(p.samples[0], 43.);
+    assert!(p.samples[1].is_nan());
+    assert_eq!(p.samples[2..], [47., 49., 51., 53.]);
+    assert!(fits(bytes, 24).is_err());
+    for (h, i, l) in [
+        (0, 0, 24),
+        (1, 0, 24),
+        (2, 4, 24),
+        (2, 0, 23),
+        (usize::MAX, 0, 24),
+    ] {
+        assert!(fits_slice(bytes, h, i, l).is_err());
+    }
+    assert!(fits_slice(&bytes[..bytes.len() - 2880], 2, 0, 24).is_err());
+}
+#[test]
+fn netcdf_named_records() {
+    use transcode::scientific::netcdf_slice as read;
+    // SciPy netcdf_file: one fixed variable, two interleaved record variables.
+    for data in [
+        include_bytes!("volume/stack1.nc").as_slice(),
+        include_bytes!("volume/stack2.nc").as_slice(),
+    ] {
+        assert_eq!(
+            read(data, "bias", 0, 6).unwrap().samples,
+            [0., 1., 2., 3., 4., 5.]
+        );
+        assert_eq!(
+            read(data, "flag", 0, 6).unwrap().samples,
+            [0., 1., 2., 3., 4., 5.]
+        );
+        let p = read(data, "temperature", 1, 12).unwrap();
+        assert!(p.samples[1].is_nan());
+        assert_eq!(p.samples[0], 6.);
+        assert_eq!(p.samples[2..], [7., 7.5, 8., 8.5]);
+        assert!(read(data, "temperature", 0, 11).is_err());
+        assert!(read(data, "temperature", 2, 12).is_err());
+        assert!(read(data, "missing", 0, 12).is_err());
+        for n in 0..data.len() - 4 {
+            assert!(read(&data[..n], "temperature", 1, 12).is_err())
+        }
+    }
+}
