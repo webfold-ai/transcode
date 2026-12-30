@@ -1,4 +1,6 @@
 //! Floating-point scientific planes. Independent from the web image allowlist.
+mod volume;
+pub use volume::{nifti_slice, nrrd_slice};
 mod planes;
 mod strips;
 pub use planes::{npy, tiff, tiff_page};

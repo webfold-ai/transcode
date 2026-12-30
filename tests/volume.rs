@@ -1,0 +1,78 @@
+// Independent fixtures. Fortran-order arange(24).reshape((3,2,2,2), order="F"),
+// int16, nibabel 5.5.0 slope/intercept 2,-3. pynrrd 1.1.4 uses t=0, big endian.
+use transcode::scientific::{nifti_slice, nrrd_slice, Plane};
+const NII: &[u8] = include_bytes!("volume/test.nii.gz");
+const NRRD: &[u8] = include_bytes!("volume/gzip.nrrd");
+#[test]
+fn volumes() {
+    let p = nifti_slice(NII, 3, 24).unwrap();
+    assert_eq!((p.width, p.height), (3, 2));
+    assert_eq!(p.samples, [33., 35., 37., 39., 41., 43.]);
+    assert_eq!(
+        nrrd_slice(NRRD, 1, 12).unwrap().samples,
+        [6., 7., 8., 9., 10., 11.]
+    );
+    assert!(nifti_slice(NII, 0, 23).is_err());
+    assert!(nrrd_slice(NRRD, 0, 11).is_err());
+    assert!(nifti_slice(NII, 4, 24).is_err());
+    assert!(nrrd_slice(NRRD, usize::MAX, 12).is_err());
+}
+#[test]
+fn invalid_gzip() {
+    type Reader = fn(&[u8], usize, usize) -> Result<Plane, String>;
+    for (d, f) in [(NII, nifti_slice as Reader), (NRRD, nrrd_slice)] {
+        for i in 0..d.len() {
+            assert!(f(&d[..i], 0, 24).is_err());
+        }
+        for i in [d.len() - 8, d.len() - 4] {
+            let mut bad = d.to_vec();
+            bad[i] ^= 1;
+            assert!(f(&bad, 0, 24).is_err());
+        }
+        let mut bad = d.to_vec();
+        bad.insert(d.len() - 8, 0);
+        assert!(f(&bad, 0, 24).is_err());
+    }
+}
+#[test]
+fn inline_only() {
+    let mut d =
+        b"NRRD0005\r\ntype: uchar\r\nsizes: 2 1\r\ndimension: 2\r\nencoding: raw\r\n".to_vec();
+    assert_eq!(
+        nrrd_slice(&[&d[..], b"\r\nAB"].concat(), 0, 2)
+            .unwrap()
+            .samples,
+        [65., 66.]
+    );
+    for bad in [
+        "datafile: other",
+        "data file: other",
+        "byte skip: 1",
+        "sizes: 1 2",
+    ] {
+        let mut v = d.clone();
+        v.extend(format!("{bad}\r\n\r\nAB").bytes());
+        assert!(nrrd_slice(&v, 0, 2).is_err());
+    }
+    d.extend(b"\r\nA");
+    assert!(nrrd_slice(&d, 0, 2).is_err());
+}
+#[test]
+fn swapped_header_and_floats() {
+    let mut d = vec![0; 352];
+    d[..4].copy_from_slice(&348_i32.to_be_bytes());
+    d[344..348].copy_from_slice(b"n+1\0");
+    for (i, n) in [(40, 2i16), (42, 2), (44, 1), (70, 16), (72, 32)] {
+        d[i..i + 2].copy_from_slice(&n.to_be_bytes());
+    }
+    d[108..112].copy_from_slice(&352_f32.to_be_bytes());
+    d[116..120].copy_from_slice(&13_f32.to_be_bytes());
+    d.extend(2.5_f32.to_be_bytes());
+    d.extend((-1.5_f32).to_be_bytes());
+    assert_eq!(nifti_slice(&d, 0, 2).unwrap().samples, [2.5, -1.5]);
+    for i in [43, 73, 108, 345] {
+        let mut invalid = d.clone();
+        invalid[i] ^= 2;
+        assert!(nifti_slice(&invalid, 0, 2).is_err());
+    }
+}

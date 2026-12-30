@@ -1,6 +1,6 @@
 //! Single-plane sample I/O. Do not promote these formats to web upload types.
 use super::{size, Plane};
-fn plane(
+pub(super) fn plane(
     raw: &[u8],
     width: usize,
     height: usize,
@@ -14,36 +14,52 @@ fn plane(
     {
         return Err("invalid scalar plane length or type".into());
     }
-    let samples = raw
-        .chunks_exact(b)
-        .map(|v| {
-            let mut bytes = [0u8; 8];
-            bytes[..b].copy_from_slice(v);
-            if !le {
-                bytes[..b].reverse()
-            }
-            let k = u64::from_le_bytes(bytes);
-            match kind {
-                b'f' if b == 2 => {
-                    let sign = if k & 32768 == 0 { 1.0 } else { -1.0 };
-                    let mant = (k & 1023) as f64 / 1024.;
-                    sign * match (k >> 10) & 31 {
-                        0 => mant * 2f64.powi(-14),
-                        31 if mant == 0. => f64::INFINITY,
-                        31 => f64::NAN,
-                        e => (1. + mant) * 2f64.powi(e as i32 - 15),
+    let samples = match (kind, b, le) {
+        (b'f', 8, true) => raw
+            .chunks_exact(8)
+            .map(|v| f64::from_le_bytes(v.try_into().unwrap()))
+            .collect(),
+        (b'f', 8, false) => raw
+            .chunks_exact(8)
+            .map(|v| f64::from_be_bytes(v.try_into().unwrap()))
+            .collect(),
+        (b'f', 4, true) => raw
+            .chunks_exact(4)
+            .map(|v| f32::from_le_bytes(v.try_into().unwrap()) as f64)
+            .collect(),
+        (b'f', 4, false) => raw
+            .chunks_exact(4)
+            .map(|v| f32::from_be_bytes(v.try_into().unwrap()) as f64)
+            .collect(),
+        _ => raw
+            .chunks_exact(b)
+            .map(|v| {
+                let mut bytes = [0u8; 8];
+                bytes[..b].copy_from_slice(v);
+                if !le {
+                    bytes[..b].reverse()
+                }
+                let k = u64::from_le_bytes(bytes);
+                match kind {
+                    b'f' if b == 2 => {
+                        let sign = if k & 32768 == 0 { 1.0 } else { -1.0 };
+                        let mant = (k & 1023) as f64 / 1024.;
+                        sign * match (k >> 10) & 31 {
+                            0 => mant * 2f64.powi(-14),
+                            31 if mant == 0. => f64::INFINITY,
+                            31 => f64::NAN,
+                            e => (1. + mant) * 2f64.powi(e as i32 - 15),
+                        }
                     }
+                    b'i' => {
+                        let shift = 64 - b * 8;
+                        (((k << shift) as i64) >> shift) as f64
+                    }
+                    _ => k as f64,
                 }
-                b'f' if b == 4 => f32::from_bits(k as u32) as f64,
-                b'f' => f64::from_bits(k),
-                b'i' => {
-                    let shift = 64 - b * 8;
-                    (((k << shift) as i64) >> shift) as f64
-                }
-                _ => k as f64,
-            }
-        })
-        .collect();
+            })
+            .collect(),
+    };
     Ok(Plane {
         width,
         height,

@@ -235,6 +235,9 @@ fn fixed_dist_huffman() -> Huffman {
 
 /// Inflate a raw DEFLATE stream (no zlib header) into `out`.
 fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    inflate_exact(data, limit, false)
+}
+pub(crate) fn inflate_exact(data: &[u8], limit: usize, strict: bool) -> Result<Vec<u8>, String> {
     let mut br = BitReader::new(data);
     let mut out: Vec<u8> = Vec::new();
     loop {
@@ -271,6 +274,9 @@ fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
         if bfinal == 1 {
             break;
         }
+    }
+    if strict && br.pos != data.len() {
+        return Err("trailing DEFLATE bytes".into());
     }
     Ok(out)
 }
