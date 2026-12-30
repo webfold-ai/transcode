@@ -1,8 +1,7 @@
 // ═══════════════════════════════════════════════════════════════════════════
 // jpeg.rs — sovereign baseline JPEG codec (decode + encode), std-only
 // ═══════════════════════════════════════════════════════════════════════════
-// Baseline sequential DCT, Huffman entropy coding (no arithmetic, no
-// progressive), 8-bit. Decodes grayscale + YCbCr with arbitrary sampling
+// Sequential and progressive DCT, Huffman entropy coding, 8-bit. Decodes grayscale + YCbCr with arbitrary sampling
 // factors (4:2:0 / 4:2:2 / 4:4:4), restart markers handled. Encodes 3-component
 // YCbCr 4:4:4 with the standard Annex-K Huffman tables and IJG quality scaling.
 // Returns/consumes canonical 8-bit RGBA (the same `png::Image` layout).
@@ -527,7 +526,31 @@ struct Component {
     bh: usize,
 }
 
+mod progressive;
 pub fn decode(data: &[u8]) -> Result<Image, String> {
+    decode_limited(data, 100_000_000)
+}
+pub fn decode_limited(data: &[u8], max_pixels: u64) -> Result<Image, String> {
+    decode_internal(data, max_pixels, false)
+}
+/// Return device colourants before the normal CMYK-to-RGB fallback.
+/// The fourth byte is the black channel, never alpha.
+pub struct CmykImage {
+    pub width: u32,
+    pub height: u32,
+    pub inks: Vec<u8>,
+}
+pub fn decode_cmyk(data: &[u8], max_pixels: u64) -> Result<CmykImage, String> {
+    let img = decode_internal(data, max_pixels, true)?;
+    Ok(CmykImage {
+        width: img.width,
+        height: img.height,
+        inks: img.pixels,
+    })
+}
+fn decode_internal(data: &[u8], max_pixels: u64, raw_cmyk: bool) -> Result<Image, String> {
+    let mut progressive = false;
+    let mut scans = progressive::Scans::default();
     let basis = dct_basis();
     let mut qtables: [[u16; 64]; 4] = [[0; 64]; 4];
     let mut dc_huff: Vec<Option<HuffDec>> = (0..4).map(|_| None).collect();
@@ -550,7 +573,15 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
             p += 1;
             continue;
         }
+        if data[p + 1] == 255 {
+            p += 1;
+            continue;
+        }
         let marker = data[p + 1];
+        if marker == 0xd9 && progressive {
+            scans.finish(&mut comps, &qtables, &basis)?;
+            return assemble(width, height, &comps, adobe, raw_cmyk);
+        }
         p += 2;
         if p + 2 > data.len() {
             return Err("JPEG: truncated marker".into());
@@ -565,7 +596,11 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
         }
         match marker {
             0xD9 => return Err("JPEG: EOI before scan".into()),
-            0xC0 | 0xC1 => {
+            0xC0..=0xC2 => {
+                if !comps.is_empty() {
+                    return Err("duplicate frame".into());
+                }
+                progressive = marker == 0xc2;
                 // SOF0 baseline / SOF1 extended sequential (treat same)
                 let len = u16::from_be_bytes([data[p], data[p + 1]]) as usize;
                 if len < 7 {
@@ -590,15 +625,15 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
                 if blocks > data.len() as u64 * 16 {
                     return Err("JPEG: dimensions exceed data".into());
                 }
-                if (width as u64) * (height as u64) > 100_000_000 {
-                    return Err("JPEG: exceeds 100MP".into());
+                if (width as u64) * (height as u64) > max_pixels.min(100_000_000) {
+                    return Err("JPEG: pixel limit".into());
                 }
                 let nc = *data
                     .get(p + 7)
                     .ok_or_else(|| "JPEG: truncated frame header".to_string())?
                     as usize;
                 // Each component is 3 bytes after the 8-byte fixed part; the segment must hold them all.
-                if len < 8 + 3 * nc {
+                if !matches!(nc, 1 | 3 | 4) || len < 8 + 3 * nc {
                     return Err("JPEG: frame header too short for its component count".into());
                 }
                 comps.clear();
@@ -620,7 +655,7 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
                 }
                 p += len;
             }
-            0xC2 => return Err("JPEG: progressive JPEG not supported".into()),
+
             0xC4 => {
                 // DHT (may contain several tables)
                 let len = u16::from_be_bytes([data[p], data[p + 1]]) as usize;
@@ -647,7 +682,7 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
                         total += *b as usize;
                         q += 1;
                     }
-                    if q + total > data.len() {
+                    if q + total > end || total > 256 {
                         return Err("JPEG: truncated DHT values".into());
                     }
                     let vals = data[q..q + total].to_vec();
@@ -721,6 +756,20 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
                         c.ta = tdta & 0x0F;
                     }
                 }
+                if progressive {
+                    p = scans.read(
+                        data,
+                        p + len,
+                        &data[p + 2..p + len],
+                        width,
+                        height,
+                        &mut comps,
+                        &dc_huff,
+                        &ac_huff,
+                        restart_interval,
+                    )?;
+                    continue;
+                }
                 p += len;
                 // entropy-coded data begins at p
                 return decode_scan(
@@ -734,6 +783,7 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
                     &ac_huff,
                     restart_interval,
                     adobe,
+                    raw_cmyk,
                     &basis,
                 );
             }
@@ -772,6 +822,7 @@ fn decode_scan(
     ac_huff: &[Option<HuffDec>],
     restart_interval: usize,
     adobe: Option<u8>,
+    raw_cmyk: bool,
     basis: &[[f32; 8]; 8],
 ) -> Result<Image, String> {
     // Only the grey (1), YCbCr (3) and CMYK (4) paths exist. Any other count, including a scan
@@ -862,11 +913,26 @@ fn decode_scan(
         }
     }
 
+    assemble(width, height, comps, adobe, raw_cmyk)
+}
+
+fn assemble(
+    width: usize,
+    height: usize,
+    comps: &[Component],
+    adobe: Option<u8>,
+    raw_cmyk: bool,
+) -> Result<Image, String> {
+    let hmax = comps.iter().map(|c| c.h as usize).max().unwrap_or(1);
+    let vmax = comps.iter().map(|c| c.v as usize).max().unwrap_or(1);
     // Assemble RGBA. Integer YCbCr→RGB via precomputed contribution tables
     // (no per-pixel float, no multiplies), and precomputed sample-index maps
     // per component (no per-pixel division for chroma upsampling).
     let mut pixels = vec![0u8; width * height * 4];
     let ncomp = comps.len();
+    if raw_cmyk && ncomp != 4 {
+        return Err("not a CMYK JPEG".into());
+    }
     // chroma→RGB contribution tables, indexed by the chroma byte 0..=255
     let mut cr_r = [0i32; 256];
     let mut cb_b = [0i32; 256];
@@ -937,6 +1003,17 @@ fn decode_scan(
                     (c0 as u8, c1 as u8, c2 as u8)
                 };
                 let di = (y * width + x) * 4;
+                if raw_cmyk {
+                    let inks = if ycck {
+                        [cy, mg, ye, 255 - k as u8]
+                    } else if adobe == Some(0) {
+                        [255 - cy, 255 - mg, 255 - ye, 255 - k as u8]
+                    } else {
+                        [cy, mg, ye, k as u8]
+                    };
+                    pixels[di..di + 4].copy_from_slice(&inks);
+                    continue;
+                }
                 pixels[di] = ((255 - cy as i32) * k / 255) as u8;
                 pixels[di + 1] = ((255 - mg as i32) * k / 255) as u8;
                 pixels[di + 2] = ((255 - ye as i32) * k / 255) as u8;
@@ -1009,19 +1086,76 @@ fn put_seg(out: &mut Vec<u8>, m: u8, body: &[u8]) {
 
 /// Encode RGBA8 pixels as a baseline JPEG (4:4:4) at the given quality (1-100).
 pub fn encode(width: u32, height: u32, pixels: &[u8], quality: u32) -> Result<Vec<u8>, String> {
+    encode_dct(width, height, pixels, quality, false, false)
+}
+
+/// Huffman progressive JPEG. One interleaved DC scan then one AC scan per plane.
+pub fn encode_progressive(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    quality: u32,
+) -> Result<Vec<u8>, String> {
+    encode_dct(width, height, pixels, quality, true, false)
+}
+
+/// Baseline JPEG with per-image Huffman tables. Quantisation and sampling
+/// match encode(). Larger images keep the standard tables to bound CPU use.
+pub fn encode_optimized(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    quality: u32,
+) -> Result<Vec<u8>, String> {
+    encode_dct(
+        width,
+        height,
+        pixels,
+        quality,
+        false,
+        u64::from(width) * u64::from(height) <= 4_194_304,
+    )
+}
+fn optimized_table(freq: &[u32; 256]) -> ([u8; 16], Vec<u8>) {
+    // Reserve the all-ones code for scan padding (T.81 Annex K).
+    let mut weights = freq.to_vec();
+    weights.push(1);
+    let mut len = crate::entropy::lengths(&weights, 16);
+    let deepest = len.iter().enumerate().max_by_key(|(_, n)| **n).unwrap().0;
+    len.swap(deepest, 256);
+    let mut counts = [0; 16];
+    let mut values = Vec::new();
+    for depth in 1..=16 {
+        for (sym, &n) in len[..256].iter().enumerate() {
+            if n == depth {
+                counts[depth as usize - 1] += 1;
+                values.push(sym as u8)
+            }
+        }
+    }
+    (counts, values)
+}
+
+fn encode_dct(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    quality: u32,
+    progressive: bool,
+    optimize: bool,
+) -> Result<Vec<u8>, String> {
     let w = width as usize;
     let h = height as usize;
-    if pixels.len() < w * h * 4 {
+    if !(1..=65535).contains(&w)
+        || !(1..=65535).contains(&h)
+        || width as u64 * height as u64 > 100_000_000
+        || pixels.len() < w * h * 4
+    {
         return Err("JPEG: pixel buffer too small".into());
     }
     let basis = dct_basis();
     let lq = scale_qtable(&STD_LUMA_Q, quality);
     let cq = scale_qtable(&STD_CHROMA_Q, quality);
-
-    let dc_l = HuffEnc::build(&DC_LUMA_BITS, &DC_LUMA_VALS);
-    let ac_l = HuffEnc::build(&AC_LUMA_BITS, &AC_LUMA_VALS);
-    let dc_c = HuffEnc::build(&DC_CHROMA_BITS, &DC_CHROMA_VALS);
-    let ac_c = HuffEnc::build(&AC_CHROMA_BITS, &AC_CHROMA_VALS);
 
     // Build Y/Cb/Cr planes padded to multiple of 8 by edge replication.
     let bw = (w + 7) / 8 * 8;
@@ -1042,6 +1176,60 @@ pub fn encode(width: u32, height: u32, pixels: &[u8], quality: u32) -> Result<Ve
         }
     }
 
+    let planes: [&Vec<f32>; 3] = [&yp, &cbp, &crp];
+    // Precompute reciprocal quant tables: per-coefficient float divide → multiply.
+    let mut inv_lq = [0.0f32; 64];
+    let mut inv_cq = [0.0f32; 64];
+    for i in 0..64 {
+        inv_lq[i] = 1.0 / lq[i] as f32;
+        inv_cq[i] = 1.0 / cq[i] as f32;
+    }
+    let inv_qts: [&[f32; 64]; 3] = [&inv_lq, &inv_cq, &inv_cq];
+    let walk = |visit: &mut dyn FnMut(usize, &[i32; 64])| {
+        let bx = bw / 8;
+        let by = bh / 8;
+        for byi in 0..by {
+            for bxi in 0..bx {
+                for comp in 0..3 {
+                    let mut block = [0.0f32; 64];
+                    for yy in 0..8 {
+                        for xx in 0..8 {
+                            block[yy * 8 + xx] =
+                                planes[comp][(byi * 8 + yy) * bw + (bxi * 8 + xx)] - 128.0;
+                        }
+                    }
+                    let freq = fdct8x8(&block, &basis);
+                    let iqt = inv_qts[comp];
+                    let mut q = [0i32; 64];
+                    for i in 0..64 {
+                        q[i] = (freq[i] * iqt[i]).round() as i32;
+                    }
+                    visit(comp, &q);
+                }
+            }
+        }
+    };
+    let tables = if optimize {
+        let mut freq = [[0u32; 256]; 4];
+        let mut pred = [0; 3];
+        walk(&mut |comp, q| {
+            let t = if comp == 0 { 0 } else { 2 };
+            freq[t][magnitude_category(q[0] - pred[comp]) as usize] += 1;
+            pred[comp] = q[0];
+            ac_symbols(q, |sym, _, _| freq[t + 1][sym] += 1);
+        });
+        freq.each_ref().map(optimized_table)
+    } else {
+        [
+            (DC_LUMA_BITS, DC_LUMA_VALS.to_vec()),
+            (AC_LUMA_BITS, AC_LUMA_VALS.to_vec()),
+            (DC_CHROMA_BITS, DC_CHROMA_VALS.to_vec()),
+            (AC_CHROMA_BITS, AC_CHROMA_VALS.to_vec()),
+        ]
+    };
+    let [dc_l, ac_l, dc_c, ac_c] = tables
+        .each_ref()
+        .map(|(bits, vals)| HuffEnc::build(bits, vals));
     // ── headers ──
     let mut out = Vec::new();
     put_marker(&mut out, 0xD8); // SOI
@@ -1073,7 +1261,7 @@ pub fn encode(width: u32, height: u32, pixels: &[u8], quality: u32) -> Result<Ve
     sof.extend_from_slice(&[1, 0x11, 0]); // Y: id1, 1x1, qt0
     sof.extend_from_slice(&[2, 0x11, 1]); // Cb
     sof.extend_from_slice(&[3, 0x11, 1]); // Cr
-    put_seg(&mut out, 0xC0, &sof);
+    put_seg(&mut out, if progressive { 0xC2 } else { 0xC0 }, &sof);
     // DHT (4 tables)
     let put_dht = |out: &mut Vec<u8>, tc_th: u8, bits: &[u8; 16], vals: &[u8]| {
         let mut body = Vec::new();
@@ -1082,64 +1270,50 @@ pub fn encode(width: u32, height: u32, pixels: &[u8], quality: u32) -> Result<Ve
         body.extend_from_slice(vals);
         put_seg(out, 0xC4, &body);
     };
-    put_dht(&mut out, 0x00, &DC_LUMA_BITS, &DC_LUMA_VALS);
-    put_dht(&mut out, 0x10, &AC_LUMA_BITS, &AC_LUMA_VALS);
-    put_dht(&mut out, 0x01, &DC_CHROMA_BITS, &DC_CHROMA_VALS);
-    put_dht(&mut out, 0x11, &AC_CHROMA_BITS, &AC_CHROMA_VALS);
+    for (id, (bits, vals)) in [0x00, 0x10, 0x01, 0x11].into_iter().zip(&tables) {
+        put_dht(&mut out, id, bits, vals)
+    }
     // SOS
     let mut sos = Vec::new();
     sos.push(3);
     sos.extend_from_slice(&[1, 0x00]); // Y: DC0 AC0
-    sos.extend_from_slice(&[2, 0x11]); // Cb: DC1 AC1
-    sos.extend_from_slice(&[3, 0x11]); // Cr
-    sos.extend_from_slice(&[0, 63, 0]); // Ss, Se, Ah/Al
+    sos.extend_from_slice(&[2, if progressive { 0x10 } else { 0x11 }]); // Cb: DC1 AC1
+    sos.extend_from_slice(&[3, if progressive { 0x10 } else { 0x11 }]); // Cr
+    sos.extend_from_slice(&[0, if progressive { 0 } else { 63 }, 0]); // Ss, Se, Ah/Al
     put_seg(&mut out, 0xDA, &sos);
 
     // ── entropy-coded scan ──
     let mut bw_writer = JpegBitWriter::new();
+    let mut ac_scans = std::array::from_fn::<_, 3, _>(|_| JpegBitWriter::new());
     let mut dc_pred = [0i32; 3];
-    let planes: [&Vec<f32>; 3] = [&yp, &cbp, &crp];
-    // Precompute reciprocal quant tables: per-coefficient float divide → multiply.
-    let mut inv_lq = [0.0f32; 64];
-    let mut inv_cq = [0.0f32; 64];
-    for i in 0..64 {
-        inv_lq[i] = 1.0 / lq[i] as f32;
-        inv_cq[i] = 1.0 / cq[i] as f32;
-    }
-    let inv_qts: [&[f32; 64]; 3] = [&inv_lq, &inv_cq, &inv_cq];
     let dchs: [&HuffEnc; 3] = [&dc_l, &dc_c, &dc_c];
     let achs: [&HuffEnc; 3] = [&ac_l, &ac_c, &ac_c];
 
-    let bx = bw / 8;
-    let by = bh / 8;
-    for byi in 0..by {
-        for bxi in 0..bx {
-            for comp in 0..3 {
-                let mut block = [0.0f32; 64];
-                for yy in 0..8 {
-                    for xx in 0..8 {
-                        block[yy * 8 + xx] =
-                            planes[comp][(byi * 8 + yy) * bw + (bxi * 8 + xx)] - 128.0;
-                    }
-                }
-                let freq = fdct8x8(&block, &basis);
-                let iqt = inv_qts[comp];
-                let mut q = [0i32; 64];
-                for i in 0..64 {
-                    q[i] = (freq[i] * iqt[i]).round() as i32;
-                }
-                encode_block(
-                    &mut bw_writer,
-                    &q,
-                    &mut dc_pred[comp],
-                    dchs[comp],
-                    achs[comp],
-                );
-            }
-        }
-    }
+    walk(&mut |comp, q| {
+        encode_dc(&mut bw_writer, q, &mut dc_pred[comp], dchs[comp]);
+        encode_ac(
+            if progressive {
+                &mut ac_scans[comp]
+            } else {
+                &mut bw_writer
+            },
+            q,
+            achs[comp],
+        );
+    });
     bw_writer.flush();
     out.extend_from_slice(&bw_writer.buf);
+    if progressive {
+        for (i, scan) in ac_scans.iter_mut().enumerate() {
+            put_seg(
+                &mut out,
+                0xDA,
+                &[1, i as u8 + 1, u8::from(i != 0), 1, 63, 0],
+            );
+            scan.flush();
+            out.extend_from_slice(&scan.buf);
+        }
+    }
     put_marker(&mut out, 0xD9); // EOI
     Ok(out)
 }
@@ -1149,13 +1323,7 @@ fn magnitude_category(v: i32) -> u32 {
     32 - a.leading_zeros()
 }
 
-fn encode_block(
-    bw: &mut JpegBitWriter,
-    q: &[i32; 64],
-    dc_pred: &mut i32,
-    dch: &HuffEnc,
-    ach: &HuffEnc,
-) {
+fn encode_dc(bw: &mut JpegBitWriter, q: &[i32; 64], dc_pred: &mut i32, dch: &HuffEnc) {
     // DC
     let diff = q[0] - *dc_pred;
     *dc_pred = q[0];
@@ -1169,6 +1337,16 @@ fn encode_block(
         } as u32;
         bw.put_bits(v, s);
     }
+}
+fn encode_ac(bw: &mut JpegBitWriter, q: &[i32; 64], ach: &HuffEnc) {
+    ac_symbols(q, |sym, v, n| {
+        bw.put_bits(ach.codes[sym], ach.sizes[sym] as u32);
+        if n != 0 {
+            bw.put_bits(v, n)
+        }
+    })
+}
+fn ac_symbols(q: &[i32; 64], mut emit: impl FnMut(usize, u32, u32)) {
     // AC in zigzag order
     let mut run = 0u32;
     for k in 1..64 {
@@ -1178,24 +1356,24 @@ fn encode_block(
         } else {
             while run >= 16 {
                 // ZRL (0xF0)
-                bw.put_bits(ach.codes[0xF0], ach.sizes[0xF0] as u32);
+                emit(0xf0, 0, 0);
                 run -= 16;
             }
             let s = magnitude_category(coef);
             let rs = ((run << 4) | s) as usize;
-            bw.put_bits(ach.codes[rs], ach.sizes[rs] as u32);
+
             let v = if coef < 0 {
                 (coef - 1) & ((1 << s) - 1)
             } else {
                 coef
             } as u32;
-            bw.put_bits(v, s);
+            emit(rs, v, s);
             run = 0;
         }
     }
     if run > 0 {
         // EOB (0x00)
-        bw.put_bits(ach.codes[0x00], ach.sizes[0x00] as u32);
+        emit(0, 0, 0);
     }
 }
 

@@ -7,7 +7,7 @@
 // LZ77 with hash chains + fixed Huffman), the zlib wrapper (Adler-32), PNG
 // chunk parsing/writing (CRC-32), and all five scanline filters.
 //
-// Scope: 8-bit channel depth, non-interlaced. Decodes color types
+// All PNG depths and Adam7. Decodes color types
 // 0 (grayscale), 2 (RGB), 3 (palette), 4 (gray+alpha), 6 (RGBA). Encodes
 // 2 (RGB) and 6 (RGBA). Output is canonical 8-bit RGBA in `Image::pixels`.
 //
@@ -53,7 +53,7 @@ fn crc32_table() -> [u32; 256] {
     t
 }
 
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let t = crc32_table();
     let mut c = 0xFFFF_FFFFu32;
     for &b in data {
@@ -234,7 +234,10 @@ fn fixed_dist_huffman() -> Huffman {
 }
 
 /// Inflate a raw DEFLATE stream (no zlib header) into `out`.
-fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    inflate_exact(data, limit, false)
+}
+pub(crate) fn inflate_exact(data: &[u8], limit: usize, strict: bool) -> Result<Vec<u8>, String> {
     let mut br = BitReader::new(data);
     let mut out: Vec<u8> = Vec::new();
     loop {
@@ -252,6 +255,9 @@ fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
                     return Err("DEFLATE: stored block LEN/NLEN mismatch".into());
                 }
                 let start = out.len();
+                if len > limit - start {
+                    return Err("inflate limit".into());
+                }
                 out.resize(start + len, 0);
                 br.read_bytes(&mut out[start..start + len])?;
             }
@@ -261,13 +267,16 @@ fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
                 } else {
                     read_dynamic_tables(&mut br)?
                 };
-                inflate_block(&mut br, &lit, &dist, &mut out)?;
+                inflate_block(&mut br, &lit, &dist, &mut out, limit)?;
             }
             _ => return Err("DEFLATE: reserved block type 3".into()),
         }
         if bfinal == 1 {
             break;
         }
+    }
+    if strict && br.pos != data.len() {
+        return Err("trailing DEFLATE bytes".into());
     }
     Ok(out)
 }
@@ -325,12 +334,16 @@ fn inflate_block(
     lit: &Huffman,
     dist: &Huffman,
     out: &mut Vec<u8>,
+    limit: usize,
 ) -> Result<(), String> {
     loop {
         let sym = lit.decode(br)?;
         if sym == 256 {
             return Ok(());
         } else if sym < 256 {
+            if out.len() == limit {
+                return Err("inflate limit".into());
+            }
             out.push(sym as u8);
         } else {
             let li = (sym - 257) as usize;
@@ -338,6 +351,9 @@ fn inflate_block(
                 return Err("DEFLATE: bad length symbol".into());
             }
             let length = LEN_BASE[li] as usize + br.bits(LEN_EXTRA[li] as u32)? as usize;
+            if length > limit - out.len() {
+                return Err("inflate limit".into());
+            }
             let dsym = dist.decode(br)? as usize;
             if dsym >= 30 {
                 return Err("DEFLATE: bad distance symbol".into());
@@ -444,7 +460,9 @@ fn hash3(d: &[u8], i: usize) -> usize {
     h & (HASH_SIZE - 1)
 }
 
-/// Greedy LZ77 + single fixed-Huffman block. Produces valid DEFLATE that any
+#[path = "png_dynamic.rs"]
+mod dynamic;
+/// Greedy LZ77 with fixed or dynamic tables. Produces valid DEFLATE that any
 /// conformant decoder (zlib, browsers) accepts.
 fn deflate(data: &[u8]) -> Vec<u8> {
     let mut bw = BitWriter::new();
@@ -454,7 +472,9 @@ fn deflate(data: &[u8]) -> Vec<u8> {
 
     let n = data.len();
     let mut head = vec![-1i32; HASH_SIZE];
-    let mut prev = vec![-1i32; n.max(1)];
+    let mut prev = vec![-1i32; n.clamp(1, WINDOW)];
+    let mut tokens = Vec::new();
+    let adaptive = (64..=4_194_304).contains(&n);
 
     let mut i = 0usize;
     while i < n {
@@ -483,12 +503,15 @@ fn deflate(data: &[u8]) -> Vec<u8> {
                         break;
                     }
                 }
-                cand = prev[c];
+                cand = prev[c % WINDOW];
                 chain -= 1;
             }
         }
 
         if best_len >= MIN_MATCH {
+            if adaptive {
+                tokens.push((best_len as u16, best_dist as u16))
+            }
             // emit <length, distance>
             let (lsym, lextra, lval) = length_to_sym(best_len);
             emit_fixed_litlen(&mut bw, lsym);
@@ -505,27 +528,37 @@ fn deflate(data: &[u8]) -> Vec<u8> {
             while i < end {
                 if i + MIN_MATCH <= n {
                     let h = hash3(data, i);
-                    prev[i] = head[h];
+                    prev[i % WINDOW] = head[h];
                     head[h] = i as i32;
                 }
                 i += 1;
             }
         } else {
+            if adaptive {
+                tokens.push((data[i] as u16, 0))
+            }
             emit_fixed_litlen(&mut bw, data[i] as u16);
             if i + MIN_MATCH <= n {
                 let h = hash3(data, i);
-                prev[i] = head[h];
+                prev[i % WINDOW] = head[h];
                 head[h] = i as i32;
             }
             i += 1;
         }
     }
     emit_fixed_litlen(&mut bw, 256); // end of block
-    bw.finish()
+    let fixed = bw.finish();
+    if adaptive {
+        let candidate = dynamic::encode(&tokens);
+        if candidate.len() < fixed.len() {
+            return candidate;
+        }
+    }
+    fixed
 }
 
 /// zlib-wrap a DEFLATE stream (2-byte header + Adler-32 trailer).
-fn zlib_compress(data: &[u8]) -> Vec<u8> {
+pub(crate) fn zlib_compress(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(0x78); // CMF: CM=8, CINFO=7 (32K window)
     out.push(0x01); // FLG: no dict, check bits make (0x78<<8|0x01)=30721 % 31 == 0
@@ -535,7 +568,7 @@ fn zlib_compress(data: &[u8]) -> Vec<u8> {
 }
 
 /// Un-zlib: strip 2-byte header + 4-byte Adler trailer, inflate, verify check.
-fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn zlib_decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     if data.len() < 6 {
         return Err("zlib: stream too short".into());
     }
@@ -547,7 +580,7 @@ fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err("zlib: preset dictionary not supported".into());
     }
     let body = &data[2..data.len() - 4];
-    let out = inflate(body)?;
+    let out = inflate(body, limit)?;
     let want = u32::from_be_bytes([
         data[data.len() - 4],
         data[data.len() - 3],
@@ -660,145 +693,162 @@ fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
-/// Decode a PNG byte stream into 8-bit RGBA. Supports color types 0/2/3/4/6,
-/// 8-bit depth, non-interlaced.
+/// Expand all standard PNG depths and Adam7 into one RGBA8 raster.
+/// Compare colour keys at source precision, before down-conversion.
 pub fn decode(data: &[u8]) -> Result<Image, String> {
-    if data.len() < 8 || data[..8] != SIGNATURE {
+    decode_limited(data, 100_000_000)
+}
+pub fn decode_limited(data: &[u8], max_pixels: u64) -> Result<Image, String> {
+    if !data.starts_with(&SIGNATURE) {
         return Err("PNG: bad signature".into());
     }
-    let mut pos = 8usize;
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut bit_depth = 0u8;
-    let mut color_type = 0u8;
-    let mut interlace = 0u8;
-    let mut idat: Vec<u8> = Vec::new();
-    let mut palette: Vec<[u8; 3]> = Vec::new();
-    let mut trns: Vec<u8> = Vec::new();
-
-    while pos + 8 <= data.len() {
-        let len = be32(&data[pos..]) as usize;
-        let ctype = &data[pos + 4..pos + 8];
-        let body_start = pos + 8;
-        if body_start + len + 4 > data.len() {
-            return Err("PNG: chunk overruns file".into());
+    let mut pos = 8;
+    let mut header = None;
+    let mut palette = None;
+    let mut trns = None;
+    let mut idat = Vec::new();
+    let mut ended = false;
+    while let Some(chunk) = data.get(pos..).filter(|c| c.len() >= 12) {
+        let n = be32(chunk) as usize;
+        if n > chunk.len() - 12 {
+            return Err("PNG: truncated chunk".into());
         }
-        let body = &data[body_start..body_start + len];
-        // CRC is over type + body
-        let want_crc = be32(&data[body_start + len..]);
-        if crc32(&data[pos + 4..body_start + len]) != want_crc {
+        let body = &chunk[8..8 + n];
+        if crc32(&chunk[4..8 + n]) != be32(&chunk[8 + n..]) {
             return Err("PNG: chunk CRC mismatch".into());
         }
-        match ctype {
-            b"IHDR" => {
-                if len != 13 {
-                    return Err("PNG: bad IHDR length".into());
-                }
-                width = be32(&body[0..]);
-                height = be32(&body[4..]);
-                bit_depth = body[8];
-                color_type = body[9];
-                interlace = body[12];
+        match &chunk[4..8] {
+            b"IHDR" if pos == 8 && n == 13 && body[10..12] == [0, 0] && body[12] <= 1 => {
+                header = Some(body)
             }
-            b"PLTE" => {
-                for c in body.chunks(3) {
-                    if c.len() == 3 {
-                        palette.push([c[0], c[1], c[2]]);
-                    }
-                }
+            _ if header.is_none() => return Err("PNG: invalid IHDR".into()),
+            b"PLTE"
+                if palette.is_none() && idat.is_empty() && (3..=768).contains(&n) && n % 3 == 0 =>
+            {
+                palette = Some(body)
             }
-            b"tRNS" => trns = body.to_vec(),
+            b"tRNS" if trns.is_none() && idat.is_empty() && (1..=256).contains(&n) => {
+                trns = Some(body)
+            }
+            b"tRNS" => return Err("PNG: invalid transparency".into()),
             b"IDAT" => idat.extend_from_slice(body),
-            b"IEND" => break,
-            _ => {} // skip ancillary chunks
+            b"IEND" if n == 0 && pos + 12 == data.len() => {
+                ended = true;
+                break;
+            }
+            _ if chunk[4] & 32 != 0 => {}
+            _ => return Err("PNG: invalid or unknown critical chunk".into()),
         }
-        pos = body_start + len + 4;
+        pos += n + 12;
     }
-
-    if bit_depth != 8 {
-        return Err(format!("PNG: only 8-bit depth supported (got {bit_depth})"));
+    if !ended || idat.is_empty() {
+        return Err("PNG: missing image data or IEND".into());
     }
-    if interlace != 0 {
-        return Err("PNG: interlaced images not supported".into());
+    let h = header.ok_or("PNG: missing IHDR")?;
+    let (width, height) = (be32(h), be32(&h[4..]));
+    let (w, ymax) = (width as usize, height as usize);
+    let area = u64::from(width) * u64::from(height);
+    if width.max(height) > 1_000_000 || area == 0 || area > max_pixels.min(100_000_000) {
+        return Err("PNG: dimension limit".into());
     }
-    if width == 0 || height == 0 {
-        return Err("PNG: zero dimension".into());
-    }
-
-    let channels = match color_type {
-        0 => 1usize, // grayscale
-        2 => 3,      // RGB
-        3 => 1,      // palette index
-        4 => 2,      // gray + alpha
-        6 => 4,      // RGBA
-        _ => return Err(format!("PNG: unsupported color type {color_type}")),
+    let (bits, ct) = (h[8] as usize, h[9]);
+    let pal = palette.unwrap_or_default();
+    let key = trns.unwrap_or_default();
+    let channels = match ct {
+        0 if matches!(bits, 1 | 2 | 4 | 8 | 16) && matches!(key.len(), 0 | 2) => 1,
+        2 if matches!(bits, 8 | 16) && matches!(key.len(), 0 | 6) => 3,
+        3 if matches!(bits, 1 | 2 | 4 | 8)
+            && !pal.is_empty()
+            && pal.len() / 3 <= 1 << bits
+            && key.len() <= pal.len() / 3 =>
+        {
+            1
+        }
+        4 if matches!(bits, 8 | 16) && key.is_empty() => 2,
+        6 if matches!(bits, 8 | 16) && key.is_empty() => 4,
+        _ => return Err("PNG: invalid depth, type, palette or colour key".into()),
     };
-    let bpp = channels; // 8-bit depth → channels == bytes/pixel
-    let raw = zlib_decompress(&idat)?;
-
-    let w = width as usize;
-    let h = height as usize;
-    let stride = w * bpp;
-    let expected = (stride + 1) * h;
-    if raw.len() < expected {
-        return Err(format!(
-            "PNG: decompressed size {} < expected {}",
-            raw.len(),
-            expected
-        ));
+    let passes: &[(usize, usize, usize, usize)] = if h[12] == 0 {
+        &[(0, 0, 1, 1)]
+    } else {
+        &[
+            (0, 0, 8, 8),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ]
+    };
+    let layout = passes
+        .iter()
+        .copied()
+        .filter(|&(x, y, _, _)| x < w && y < ymax)
+        .map(|(x, y, dx, dy)| {
+            let count = (w - x).div_ceil(dx);
+            let stride = (count * channels * bits).div_ceil(8);
+            (x, y, dx, dy, count, stride)
+        });
+    let expected: usize = layout
+        .clone()
+        .map(|(_, y, _, dy, _, s)| (s + 1) * (ymax - y).div_ceil(dy))
+        .sum();
+    let raw = zlib_decompress(&idat, expected)?;
+    if raw.len() != expected {
+        return Err("PNG: unexpected scanline length".into());
     }
-
-    // Unfilter into a tightly-packed buffer of `channels`-byte pixels.
-    let mut unfiltered = vec![0u8; stride * h];
-    let mut prev = vec![0u8; stride];
-    for y in 0..h {
-        let in_off = y * (stride + 1);
-        let filter = raw[in_off];
-        let line = &mut unfiltered[y * stride..(y + 1) * stride];
-        line.copy_from_slice(&raw[in_off + 1..in_off + 1 + stride]);
-        unfilter(filter, line, &prev, bpp)?;
-        prev.copy_from_slice(line);
-    }
-
-    // Expand to RGBA8.
-    let mut pixels = vec![0u8; w * h * 4];
-    for p in 0..w * h {
-        let src = &unfiltered[p * bpp..p * bpp + bpp];
-        let dst = &mut pixels[p * 4..p * 4 + 4];
-        match color_type {
-            0 => {
-                dst[0] = src[0];
-                dst[1] = src[0];
-                dst[2] = src[0];
-                dst[3] = 255;
+    let mut pixels = vec![0; area as usize * 4];
+    let mut cursor = 0;
+    let max = (1u32 << bits) - 1;
+    for (x0, y0, dx, dy, count, stride) in layout {
+        let mut prev = vec![0; stride];
+        let mut row = vec![0; stride];
+        for y in (y0..ymax).step_by(dy) {
+            row.copy_from_slice(&raw[cursor + 1..cursor + 1 + stride]);
+            unfilter(raw[cursor], &mut row, &prev, (channels * bits).div_ceil(8))?;
+            cursor += 1 + stride;
+            for x in 0..count {
+                let sample = |k: usize| -> u16 {
+                    let i = x * channels + k;
+                    match bits {
+                        16 => u16::from_be_bytes([row[2 * i], row[2 * i + 1]]),
+                        8 => row[i] as u16,
+                        _ => {
+                            ((row[i * bits / 8] >> (8 - bits - (i * bits % 8))) & max as u8) as u16
+                        }
+                    }
+                };
+                let byte = |k| ((sample(k) as u32 * 255 + max / 2) / max) as u8;
+                let alpha = || {
+                    if !key.is_empty()
+                        && key
+                            .chunks_exact(2)
+                            .enumerate()
+                            .all(|(k, s)| sample(k).to_be_bytes() == s)
+                    {
+                        0
+                    } else {
+                        255
+                    }
+                };
+                let rgba = match ct {
+                    0 => [byte(0), byte(0), byte(0), alpha()],
+                    2 => [byte(0), byte(1), byte(2), alpha()],
+                    3 => {
+                        let i = sample(0) as usize;
+                        let rgb = pal.get(i * 3..i * 3 + 3).ok_or("PNG: palette index")?;
+                        [rgb[0], rgb[1], rgb[2], key.get(i).copied().unwrap_or(255)]
+                    }
+                    4 => [byte(0), byte(0), byte(0), byte(1)],
+                    _ => [byte(0), byte(1), byte(2), byte(3)],
+                };
+                let j = (y * w + x0 + x * dx) * 4;
+                pixels[j..j + 4].copy_from_slice(&rgba);
             }
-            2 => {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
-                dst[3] = 255;
-            }
-            3 => {
-                let idx = src[0] as usize;
-                let rgb = *palette.get(idx).ok_or("PNG: palette index out of range")?;
-                dst[0] = rgb[0];
-                dst[1] = rgb[1];
-                dst[2] = rgb[2];
-                dst[3] = *trns.get(idx).unwrap_or(&255);
-            }
-            4 => {
-                dst[0] = src[0];
-                dst[1] = src[0];
-                dst[2] = src[0];
-                dst[3] = src[1];
-            }
-            6 => {
-                dst.copy_from_slice(src);
-            }
-            _ => unreachable!(),
+            std::mem::swap(&mut row, &mut prev);
         }
     }
-
     Ok(Image {
         width,
         height,
@@ -806,9 +856,51 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
     })
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// PNG encode
-// ─────────────────────────────────────────────────────────────────────────
+/// Emit a true indexed image, retaining alpha on each palette entry.
+pub fn encode_indexed(
+    width: u32,
+    height: u32,
+    palette: &[[u8; 4]],
+    indices: &[u8],
+) -> Result<Vec<u8>, String> {
+    let n = u64::from(width) * u64::from(height);
+    if n == 0
+        || n > 100_000_000
+        || n != indices.len() as u64
+        || !(1..=256).contains(&palette.len())
+        || indices.iter().any(|&i| i as usize >= palette.len())
+    {
+        return Err("PNG: invalid indexed image".into());
+    }
+    let mut out = SIGNATURE.to_vec();
+    let mut hdr = width.to_be_bytes().to_vec();
+    hdr.extend(height.to_be_bytes());
+    hdr.extend([8, 3, 0, 0, 0]);
+    write_chunk(&mut out, b"IHDR", &hdr);
+    write_chunk(
+        &mut out,
+        b"PLTE",
+        &palette
+            .iter()
+            .flat_map(|p| p[..3].iter().copied())
+            .collect::<Vec<_>>(),
+    );
+    if palette.iter().any(|p| p[3] != 255) {
+        write_chunk(
+            &mut out,
+            b"tRNS",
+            &palette.iter().map(|p| p[3]).collect::<Vec<_>>(),
+        );
+    }
+    let mut raw = Vec::new();
+    for row in indices.chunks_exact(width as usize) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    write_chunk(&mut out, b"IDAT", &zlib_compress(&raw));
+    write_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
 
 fn write_chunk(out: &mut Vec<u8>, ctype: &[u8; 4], body: &[u8]) {
     out.extend_from_slice(&(body.len() as u32).to_be_bytes());
@@ -825,7 +917,11 @@ fn write_chunk(out: &mut Vec<u8>, ctype: &[u8; 4], body: &[u8]) {
 pub fn encode(width: u32, height: u32, pixels: &[u8], alpha: bool) -> Result<Vec<u8>, String> {
     let w = width as usize;
     let h = height as usize;
-    if pixels.len() < w * h * 4 {
+    if w == 0
+        || h == 0
+        || u64::from(width) * u64::from(height) > 100_000_000
+        || pixels.len() < w * h * 4
+    {
         return Err("PNG: pixel buffer too small for dimensions".into());
     }
     let (color_type, bpp) = if alpha { (6u8, 4usize) } else { (2u8, 3usize) };
@@ -916,7 +1012,7 @@ mod tests {
         ];
         for inp in inputs {
             let comp = deflate(&inp);
-            let back = inflate(&comp).expect("inflate our own deflate");
+            let back = inflate(&comp, 1 << 24).expect("inflate our own deflate");
             assert_eq!(back, inp, "self roundtrip failed for len {}", inp.len());
         }
     }
@@ -927,7 +1023,7 @@ mod tests {
             .map(|i| ((i * 7 + i / 13) % 256) as u8)
             .collect();
         let z = zlib_compress(&data);
-        let back = zlib_decompress(&z).expect("zlib roundtrip");
+        let back = zlib_decompress(&z, 1 << 24).expect("zlib roundtrip");
         assert_eq!(back, data);
     }
 

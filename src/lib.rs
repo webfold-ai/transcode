@@ -1,4 +1,4 @@
-//! Library surface for the sovereign codec crate — exposes the from-scratch codec
+//! Library surface for the sovereign codec crate — exposes the codec
 //! decoders/encoders so other crates can call them (e.g. `transcode::flac::decode(bytes)`
 //! → `(samples i32, rate, channels, bps)` for the STT audio front-end). The `transcode`
 //! binary (`main.rs`) keeps its own module tree; this just makes the codecs reusable.
@@ -15,6 +15,7 @@ pub mod av1_frame;
 pub mod av1_intra;
 pub mod av1_obu;
 pub mod codec;
+mod entropy;
 pub mod flac;
 pub mod h264;
 pub mod h264_i4x4;
@@ -23,6 +24,7 @@ pub mod h264_intra;
 pub mod h264bits;
 pub mod heif;
 pub mod jpeg;
+pub mod metadata;
 pub mod mjpeg;
 pub mod mkv;
 pub mod mp3;
@@ -32,4 +34,5 @@ pub mod opus;
 pub mod opus_tables;
 pub mod png;
 pub mod preview;
+pub mod scientific;
 pub mod webp;

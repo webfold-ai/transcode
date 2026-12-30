@@ -497,6 +497,19 @@ fn decode_residual(r: &mut R, blocksize: usize, order: usize) -> Result<Vec<i64>
     Ok(res)
 }
 
+/// A side channel has at most 33 signed bits. Check before restoring wasted
+/// bits so corrupt predictor values cannot wrap back into the sample range.
+fn check_samples(samples: &[i64], width: u32) -> Result<(), String> {
+    if !(1..=33).contains(&width) {
+        return Err("FLAC: invalid sample width".into());
+    }
+    let half = 1_i64 << (width - 1);
+    if samples.iter().any(|&s| !(-half..half).contains(&s)) {
+        return Err("FLAC: sample exceeds declared width".into());
+    }
+    Ok(())
+}
+
 fn decode_subframe(r: &mut R, blocksize: usize, bps: u32) -> Result<Vec<i64>, String> {
     let _pad = r.bit();
     let typ = r.bits(6);
@@ -557,6 +570,7 @@ fn decode_subframe(r: &mut R, blocksize: usize, bps: u32) -> Result<Vec<i64>, St
     } else {
         vec![0i64; blocksize]
     };
+    check_samples(&s, b)?;
     if wasted > 0 {
         for v in s.iter_mut() {
             *v <<= wasted;
@@ -701,6 +715,9 @@ pub fn decode(data: &[u8]) -> Result<(Vec<i32>, u32, u16, u32), String> {
             return Err("FLAC: frame channel count differs from STREAMINFO".into());
         }
         for c in 0..ch {
+            if matches!(cassign, 8..=10) {
+                check_samples(&frame[c], bps)?;
+            }
             chans[c].extend_from_slice(&frame[c]);
         }
         got += bs as u64;
@@ -714,4 +731,18 @@ pub fn decode(data: &[u8]) -> Result<(Vec<i32>, u32, u16, u32), String> {
         }
     }
     Ok((out, rate, channels, bps))
+}
+
+#[test]
+fn stereo_sample_widths() {
+    for bits in [1, 8, 16, 24, 32, 33] {
+        let half = 1_i64 << (bits - 1);
+        assert!(check_samples(&[-half, 0, half - 1], bits).is_ok());
+        for invalid in [-half - 1, half, i64::MIN, i64::MAX] {
+            assert!(check_samples(&[invalid], bits).is_err());
+        }
+    }
+    let samples: Vec<_> = [-32768, 32767, 32767, -32768, 0, 0].repeat(512);
+    let bytes = encode(&samples, 48000, 2, 16);
+    assert_eq!(decode(&bytes).unwrap().0, samples);
 }

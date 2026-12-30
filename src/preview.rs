@@ -9,7 +9,20 @@ use crate::{jpeg, png};
 
 /// Decode a supported raster image into canonical RGBA.
 pub fn decode_image(data: &[u8]) -> Result<png::Image, String> {
-    png::decode(data).or_else(|_| jpeg::decode(data))
+    decode_limited(data, 100_000_000)
+}
+pub fn decode_limited(data: &[u8], max_pixels: u64) -> Result<png::Image, String> {
+    if data.starts_with(b"\x89PNG") {
+        return png::decode_limited(data, max_pixels);
+    }
+    if data.starts_with(&[255, 216]) {
+        return jpeg::decode_limited(data, max_pixels);
+    }
+    #[cfg(feature = "webp-full")]
+    if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        return crate::webp::decode(data, max_pixels);
+    }
+    Err("unsupported raster".into())
 }
 
 fn luminance(rgba: &[u8]) -> u8 {

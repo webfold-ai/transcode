@@ -1,11 +1,9 @@
 //! Lossless WebP (VP8L) encoder for RGBA8 input.
 //!
-//! The bitstream is valid VP8L with no predictive transform, no colour cache, and flat
-//! 8-bit prefix codes for the four literal channels. That is correct but not compact: each
-//! pixel costs about four bytes before the RIFF wrapper. Entropy coding (per-image prefix
-//! codes, transforms, colour cache) is the next step if output size matters.
-//!
-//! Lossy WebP (VP8) is not implemented.
+//! Compares bounded adaptive VP8L candidates with a flat-code fallback.
+//! The output is lossless even for RGB values under transparent alpha.
+mod compact;
+// Enable webp-full for lossy encoding and both decoders.
 
 /// Encode `pixels` (RGBA8, row-major, `width * height * 4` bytes) as a lossless WebP file.
 pub fn encode(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, String> {
@@ -22,6 +20,12 @@ pub fn encode(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, String>
         ));
     }
 
+    if width as u64 * height as u64 <= 4_194_304 {
+        let packed = compact::encode(width, height, pixels);
+        if packed.len() <= expected + 140 {
+            return Ok(riff_wrap(&packed));
+        }
+    }
     let mut bits = BitWriter::default();
     // VP8L signature, then width-1 and height-1 (14 bits each), alpha hint, version 0.
     bits.put(0x2f, 8);
@@ -125,6 +129,43 @@ impl BitWriter {
             self.out.push(self.acc as u8);
         }
         self.out
+    }
+}
+
+#[cfg(feature = "webp-full")]
+mod container;
+#[cfg(feature = "webp-full")]
+mod lossless;
+#[cfg(feature = "webp-full")]
+mod lossy;
+#[cfg(feature = "webp-full")]
+pub use container::{decode, encode_animation, encode_lossy};
+
+#[cfg(feature = "webp-full")]
+#[derive(Debug)]
+#[allow(dead_code)]
+enum DecodingError {
+    Io,
+    BitStreamError,
+    ChromaPredictionModeInvalid(i8),
+    ColorSpaceInvalid(u8),
+    HuffmanError,
+    InconsistentImageSizes,
+    IntraPredictionModeInvalid(i8),
+    InvalidColorCacheBits(u8),
+    LosslessSignatureInvalid(u8),
+    LumaPredictionModeInvalid(i8),
+    NotEnoughInitData,
+    TransformError,
+    UnsupportedFeature(String),
+    VersionNumberInvalid(u8),
+    Vp8MagicInvalid([u8; 3]),
+    InvalidDimensions,
+}
+#[cfg(feature = "webp-full")]
+impl From<std::io::Error> for DecodingError {
+    fn from(_: std::io::Error) -> Self {
+        Self::Io
     }
 }
 

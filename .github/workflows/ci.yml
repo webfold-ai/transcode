@@ -36,6 +36,12 @@ jobs:
         run: cargo build --locked --all-targets
       - name: Test
         run: cargo test --locked --no-fail-fast
+      - name: Check NIfTI ramp throughput and peak RSS
+        run: |
+          cargo build --release --locked --example volume
+          for n in 1 2 4; do
+            for mode in reopen reuse; do target/release/examples/volume "$mode" "$n"; done
+          done
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
