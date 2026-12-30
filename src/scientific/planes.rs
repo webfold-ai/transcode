@@ -10,7 +10,8 @@ fn plane(
     limit: usize,
 ) -> Result<Plane, String> {
     let n = size(width, height, limit)?;
-    if !matches!((kind, b), (b'u' | b'i', 1 | 2 | 4 | 8) | (b'f', 4 | 8)) || raw.len() != n * b {
+    if !matches!((kind, b), (b'u' | b'i', 1 | 2 | 4 | 8) | (b'f', 2 | 4 | 8)) || raw.len() != n * b
+    {
         return Err("invalid scalar plane length or type".into());
     }
     let samples = raw
@@ -23,6 +24,16 @@ fn plane(
             }
             let k = u64::from_le_bytes(bytes);
             match kind {
+                b'f' if b == 2 => {
+                    let sign = if k & 32768 == 0 { 1.0 } else { -1.0 };
+                    let mant = (k & 1023) as f64 / 1024.;
+                    sign * match (k >> 10) & 31 {
+                        0 => mant * 2f64.powi(-14),
+                        31 if mant == 0. => f64::INFINITY,
+                        31 => f64::NAN,
+                        e => (1. + mant) * 2f64.powi(e as i32 - 15),
+                    }
+                }
                 b'f' if b == 4 => f32::from_bits(k as u32) as f64,
                 b'f' => f64::from_bits(k),
                 b'i' => {
@@ -39,7 +50,7 @@ fn plane(
         samples,
     })
 }
-/// NPY 1/2/3 numeric, C-order two-dimensional arrays. Never evaluate Python
+/// NPY 1/2/3 numeric, C- or Fortran-order two-dimensional arrays. Never evaluate Python
 /// expressions or unpickle objects. Reject unknown or duplicate dictionary keys.
 pub fn npy(d: &[u8], limit: usize) -> Result<Plane, String> {
     if d.len() < 12 || &d[..6] != b"\x93NUMPY" || d[7] != 0 {
@@ -64,7 +75,7 @@ pub fn npy(d: &[u8], limit: usize) -> Result<Plane, String> {
         .and_then(|x| x.strip_suffix('}'))
         .ok_or("NPY dictionary")?
         .trim();
-    let (mut ty, mut dims, mut c) = (None, None, false);
+    let (mut ty, mut dims, mut c) = (None, None, None);
     while !s.is_empty() {
         let (k, rest) = s.split_once(':').ok_or("NPY key")?;
         s = rest.trim_start();
@@ -79,9 +90,14 @@ pub fn npy(d: &[u8], limit: usize) -> Result<Plane, String> {
                 ty = Some(code.as_bytes());
                 s = rest;
             }
-            "'fortran_order'" | "\"fortran_order\"" if !c => {
-                s = s.strip_prefix("False").ok_or("NPY requires row major")?;
-                c = true
+            "'fortran_order'" | "\"fortran_order\"" if c.is_none() => {
+                if let Some(rest) = s.strip_prefix("False") {
+                    s = rest;
+                    c = Some(false)
+                } else {
+                    s = s.strip_prefix("True").ok_or("NPY order")?;
+                    c = Some(true)
+                }
             }
             "'shape'" | "\"shape\"" if dims.is_none() => {
                 let (shape, rest) = s
@@ -109,10 +125,10 @@ pub fn npy(d: &[u8], limit: usize) -> Result<Plane, String> {
     let &[endian, kind, len] = ty.ok_or("missing dtype")? else {
         return Err("unsupported NPY dtype".into());
     };
-    if !c || !matches!(endian, b'<' | b'>' | b'|') || (endian == b'|' && len != b'1') {
+    if c.is_none() || !matches!(endian, b'<' | b'>' | b'|') || (endian == b'|' && len != b'1') {
         return Err("invalid NPY layout".into());
     }
-    plane(
+    let mut p = plane(
         &d[start + n..],
         w,
         h,
@@ -120,11 +136,18 @@ pub fn npy(d: &[u8], limit: usize) -> Result<Plane, String> {
         len.wrapping_sub(b'0') as usize,
         endian != b'>',
         limit,
-    )
+    )?;
+    if c == Some(true) {
+        p.samples = (0..w * h).map(|i| p.samples[(i % w) * h + i / w]).collect()
+    }
+    Ok(p)
 }
-/// Classic TIFF, first directory. Uncompressed strips, top-left BlackIsZero,
-/// one sample per pixel. Offsets always reference the original file.
+/// Read the first single-channel BlackIsZero plane of a classic TIFF.
 pub fn tiff(d: &[u8], limit: usize) -> Result<Plane, String> {
+    tiff_page(d, 0, limit)
+}
+/// Zero-based IFD index. Strips or tiles, uncompressed, Deflate, LZW or PackBits.
+pub fn tiff_page(d: &[u8], page: usize, limit: usize) -> Result<Plane, String> {
     let le = match d.get(..4) {
         Some(b"II*\0") => true,
         Some(b"MM\0*") => false,
@@ -142,7 +165,24 @@ pub fn tiff(d: &[u8], limit: usize) -> Result<Plane, String> {
         }
         Ok(u32::from_le_bytes(x) as usize)
     };
-    let base = read(4, 4)?;
+    if page >= 4096 {
+        return Err("TIFF page limit".into());
+    }
+    let mut base = read(4, 4)?;
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..page {
+        if base < 8 || !seen.insert(base) {
+            return Err("missing or repeated TIFF page".into());
+        }
+        let n = read(base, 2)?;
+        if n > 1024 || d.len() - base < 6 + 12 * n {
+            return Err("short TIFF directory".into());
+        }
+        base = read(base + 2 + n * 12, 4)?;
+    }
+    if seen.contains(&base) {
+        return Err("TIFF page cycle".into());
+    }
     let count = read(base, 2)?;
     if count > 1024 || base < 8 || d.len() - base < 6 + 12 * count {
         return Err("invalid TIFF directory".into());
@@ -163,9 +203,8 @@ pub fn tiff(d: &[u8], limit: usize) -> Result<Plane, String> {
             _ => return Err("unsupported TIFF field".into()),
         };
         let n = read(p + 4, 4)?;
-        if n == 0 || n > 65536 || (!matches!(tag, 273 | 279) && n != 1) || matches!(tag, 322..=325)
-        {
-            return Err("bad TIFF field count or tiled data".into());
+        if n == 0 || n > 65536 || (!matches!(tag, 273 | 279 | 324 | 325) && n != 1) {
+            return Err("bad TIFF field count".into());
         }
         let at = if n * b <= 4 { p + 8 } else { read(p + 8, 4)? };
         if at > d.len() || n * b > d.len() - at || tags.insert(tag, (at, b, n)).is_some() {
@@ -180,13 +219,23 @@ pub fn tiff(d: &[u8], limit: usize) -> Result<Plane, String> {
     let h = scalar(257, 0)?;
     let count = size(w, h, limit)?;
     let bits = scalar(258, 1)?;
-    let rows = scalar(278, h)?;
+    let tiled = tags.contains_key(&322);
+    let (tw, rows, offsets, counts) = if tiled {
+        if tags.contains_key(&273) || tags.contains_key(&279) {
+            return Err("mixed TIFF layout".into());
+        }
+        (scalar(322, 0)?, scalar(323, 0)?, 324, 325)
+    } else {
+        (w, scalar(278, h)?.min(h), 273, 279)
+    };
+    let compression = scalar(259, 1)?;
+    let predictor = scalar(317, 1)?;
     if !matches!(bits, 8 | 16 | 32 | 64)
         || rows == 0
+        || tw == 0
+        || !matches!(predictor, 1..=3)
         || scalar(262, 0)? != 1
-        || [259, 274, 277, 284, 317]
-            .iter()
-            .any(|&t| scalar(t, 1) != Ok(1))
+        || [274, 277, 284].iter().any(|&t| scalar(t, 1) != Ok(1))
     {
         return Err("unsupported TIFF layout".into());
     }
@@ -196,7 +245,23 @@ pub fn tiff(d: &[u8], limit: usize) -> Result<Plane, String> {
         3 => b'f',
         _ => return Err("TIFF sample type".into()),
     };
-    let strips = h.div_ceil(rows);
+    if (predictor == 3 && kind != b'f') || (predictor == 2 && kind == b'f') {
+        return Err("TIFF predictor type".into());
+    }
+    let across = w.div_ceil(tw);
+    let strips = across * h.div_ceil(rows);
+    let b = bits / 8;
+    let block = tw
+        .checked_mul(rows)
+        .filter(|&n| n <= 25_000_000)
+        .ok_or("TIFF block size")?;
+    if strips > 65536
+        || block
+            .checked_mul(strips)
+            .is_none_or(|n| n > count.saturating_mul(4).max(1_048_576))
+    {
+        return Err("TIFF padding limit".into());
+    }
     let field = |tag, i| -> Result<usize, String> {
         let &(p, b, n) = tags.get(&tag).ok_or("missing strip field")?;
         if n != strips {
@@ -204,17 +269,24 @@ pub fn tiff(d: &[u8], limit: usize) -> Result<Plane, String> {
         }
         read(p + b * i, b)
     };
-    let mut bytes = Vec::new();
-    if count * (bits / 8) > d.len() {
-        return Err("impossible TIFF size".into());
-    }
+    let mut bytes = vec![0; count * b];
     for i in 0..strips {
-        let p = field(273, i)?;
-        let n = field(279, i)?;
-        if n != w * rows.min(h - i * rows) * (bits / 8) || p > d.len() || n > d.len() - p {
-            return Err("strip outside data".into());
+        let p = field(offsets, i)?;
+        let n = field(counts, i)?;
+        let x = (i % across) * tw;
+        let y = (i / across) * rows;
+        let rh = if tiled { rows } else { rows.min(h - y) };
+        let src = d
+            .get(p..)
+            .and_then(|t| t.get(..n))
+            .ok_or("TIFF data outside file")?;
+        let mut data = super::strips::decode(compression, src, tw * rh * b)?;
+        for (j, row) in data.chunks_exact_mut(tw * b).take(h - y).enumerate() {
+            super::strips::undo(row, b, predictor, le);
+            let start = ((y + j) * w + x) * b;
+            let len = tw.min(w - x) * b;
+            bytes[start..start + len].copy_from_slice(&row[..len]);
         }
-        bytes.extend_from_slice(&d[p..p + n])
     }
     plane(&bytes, w, h, kind, bits / 8, le, limit)
 }
@@ -254,13 +326,20 @@ impl Plane {
     }
     /// One little-endian, double-precision strip, no compression.
     pub fn encode_tiff(&self) -> Result<Vec<u8>, String> {
+        self.write_tiff(false)
+    }
+    /// Lossless Adobe Deflate compression with an exact f64 sample format.
+    pub fn encode_tiff_deflate(&self) -> Result<Vec<u8>, String> {
+        self.write_tiff(true)
+    }
+    fn write_tiff(&self, compress: bool) -> Result<Vec<u8>, String> {
         self.check()?;
         let mut out = b"II*\0\x08\0\0\0".to_vec();
         let tags = [
             (256u16, 4u16, self.width),
             (257, 4, self.height),
             (258, 3, 64),
-            (259, 3, 1),
+            (259, 3, if compress { 8 } else { 1 }),
             (262, 3, 1),
             (273, 4, 136),
             (277, 3, 1),
@@ -278,6 +357,13 @@ impl Plane {
         out.resize(136, 0);
         for v in &self.samples {
             out.extend(v.to_le_bytes())
+        }
+        if compress {
+            let packed = crate::png::zlib_compress(&out[136..]);
+            out.truncate(136);
+            let offset = 10 + 8 * 12 + 8;
+            out[offset..offset + 4].copy_from_slice(&(packed.len() as u32).to_le_bytes());
+            out.extend(packed)
         }
         Ok(out)
     }
@@ -298,6 +384,7 @@ mod tests {
                 tiff as fn(&[u8], usize) -> Result<Plane, String>,
             ),
             (p.encode_npy().unwrap(), npy),
+            (p.encode_tiff_deflate().unwrap(), tiff),
             (p.encode_pfm().unwrap(), super::super::pfm),
         ] {
             assert_eq!(decode(&d, 4).unwrap(), p);

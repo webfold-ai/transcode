@@ -1086,7 +1086,7 @@ fn put_seg(out: &mut Vec<u8>, m: u8, body: &[u8]) {
 
 /// Encode RGBA8 pixels as a baseline JPEG (4:4:4) at the given quality (1-100).
 pub fn encode(width: u32, height: u32, pixels: &[u8], quality: u32) -> Result<Vec<u8>, String> {
-    encode_dct(width, height, pixels, quality, false)
+    encode_dct(width, height, pixels, quality, false, false)
 }
 
 /// Huffman progressive JPEG. One interleaved DC scan then one AC scan per plane.
@@ -1096,7 +1096,44 @@ pub fn encode_progressive(
     pixels: &[u8],
     quality: u32,
 ) -> Result<Vec<u8>, String> {
-    encode_dct(width, height, pixels, quality, true)
+    encode_dct(width, height, pixels, quality, true, false)
+}
+
+/// Baseline JPEG with per-image Huffman tables. Quantisation and sampling
+/// match encode(). Larger images keep the standard tables to bound CPU use.
+pub fn encode_optimized(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    quality: u32,
+) -> Result<Vec<u8>, String> {
+    encode_dct(
+        width,
+        height,
+        pixels,
+        quality,
+        false,
+        u64::from(width) * u64::from(height) <= 4_194_304,
+    )
+}
+fn optimized_table(freq: &[u32; 256]) -> ([u8; 16], Vec<u8>) {
+    // Reserve the all-ones code for scan padding (T.81 Annex K).
+    let mut weights = freq.to_vec();
+    weights.push(1);
+    let mut len = crate::entropy::lengths(&weights, 16);
+    let deepest = len.iter().enumerate().max_by_key(|(_, n)| **n).unwrap().0;
+    len.swap(deepest, 256);
+    let mut counts = [0; 16];
+    let mut values = Vec::new();
+    for depth in 1..=16 {
+        for (sym, &n) in len[..256].iter().enumerate() {
+            if n == depth {
+                counts[depth as usize - 1] += 1;
+                values.push(sym as u8)
+            }
+        }
+    }
+    (counts, values)
 }
 
 fn encode_dct(
@@ -1105,6 +1142,7 @@ fn encode_dct(
     pixels: &[u8],
     quality: u32,
     progressive: bool,
+    optimize: bool,
 ) -> Result<Vec<u8>, String> {
     let w = width as usize;
     let h = height as usize;
@@ -1118,11 +1156,6 @@ fn encode_dct(
     let basis = dct_basis();
     let lq = scale_qtable(&STD_LUMA_Q, quality);
     let cq = scale_qtable(&STD_CHROMA_Q, quality);
-
-    let dc_l = HuffEnc::build(&DC_LUMA_BITS, &DC_LUMA_VALS);
-    let ac_l = HuffEnc::build(&AC_LUMA_BITS, &AC_LUMA_VALS);
-    let dc_c = HuffEnc::build(&DC_CHROMA_BITS, &DC_CHROMA_VALS);
-    let ac_c = HuffEnc::build(&AC_CHROMA_BITS, &AC_CHROMA_VALS);
 
     // Build Y/Cb/Cr planes padded to multiple of 8 by edge replication.
     let bw = (w + 7) / 8 * 8;
@@ -1143,6 +1176,60 @@ fn encode_dct(
         }
     }
 
+    let planes: [&Vec<f32>; 3] = [&yp, &cbp, &crp];
+    // Precompute reciprocal quant tables: per-coefficient float divide → multiply.
+    let mut inv_lq = [0.0f32; 64];
+    let mut inv_cq = [0.0f32; 64];
+    for i in 0..64 {
+        inv_lq[i] = 1.0 / lq[i] as f32;
+        inv_cq[i] = 1.0 / cq[i] as f32;
+    }
+    let inv_qts: [&[f32; 64]; 3] = [&inv_lq, &inv_cq, &inv_cq];
+    let walk = |visit: &mut dyn FnMut(usize, &[i32; 64])| {
+        let bx = bw / 8;
+        let by = bh / 8;
+        for byi in 0..by {
+            for bxi in 0..bx {
+                for comp in 0..3 {
+                    let mut block = [0.0f32; 64];
+                    for yy in 0..8 {
+                        for xx in 0..8 {
+                            block[yy * 8 + xx] =
+                                planes[comp][(byi * 8 + yy) * bw + (bxi * 8 + xx)] - 128.0;
+                        }
+                    }
+                    let freq = fdct8x8(&block, &basis);
+                    let iqt = inv_qts[comp];
+                    let mut q = [0i32; 64];
+                    for i in 0..64 {
+                        q[i] = (freq[i] * iqt[i]).round() as i32;
+                    }
+                    visit(comp, &q);
+                }
+            }
+        }
+    };
+    let tables = if optimize {
+        let mut freq = [[0u32; 256]; 4];
+        let mut pred = [0; 3];
+        walk(&mut |comp, q| {
+            let t = if comp == 0 { 0 } else { 2 };
+            freq[t][magnitude_category(q[0] - pred[comp]) as usize] += 1;
+            pred[comp] = q[0];
+            ac_symbols(q, |sym, _, _| freq[t + 1][sym] += 1);
+        });
+        freq.each_ref().map(optimized_table)
+    } else {
+        [
+            (DC_LUMA_BITS, DC_LUMA_VALS.to_vec()),
+            (AC_LUMA_BITS, AC_LUMA_VALS.to_vec()),
+            (DC_CHROMA_BITS, DC_CHROMA_VALS.to_vec()),
+            (AC_CHROMA_BITS, AC_CHROMA_VALS.to_vec()),
+        ]
+    };
+    let [dc_l, ac_l, dc_c, ac_c] = tables
+        .each_ref()
+        .map(|(bits, vals)| HuffEnc::build(bits, vals));
     // ── headers ──
     let mut out = Vec::new();
     put_marker(&mut out, 0xD8); // SOI
@@ -1183,10 +1270,9 @@ fn encode_dct(
         body.extend_from_slice(vals);
         put_seg(out, 0xC4, &body);
     };
-    put_dht(&mut out, 0x00, &DC_LUMA_BITS, &DC_LUMA_VALS);
-    put_dht(&mut out, 0x10, &AC_LUMA_BITS, &AC_LUMA_VALS);
-    put_dht(&mut out, 0x01, &DC_CHROMA_BITS, &DC_CHROMA_VALS);
-    put_dht(&mut out, 0x11, &AC_CHROMA_BITS, &AC_CHROMA_VALS);
+    for (id, (bits, vals)) in [0x00, 0x10, 0x01, 0x11].into_iter().zip(&tables) {
+        put_dht(&mut out, id, bits, vals)
+    }
     // SOS
     let mut sos = Vec::new();
     sos.push(3);
@@ -1200,49 +1286,21 @@ fn encode_dct(
     let mut bw_writer = JpegBitWriter::new();
     let mut ac_scans = std::array::from_fn::<_, 3, _>(|_| JpegBitWriter::new());
     let mut dc_pred = [0i32; 3];
-    let planes: [&Vec<f32>; 3] = [&yp, &cbp, &crp];
-    // Precompute reciprocal quant tables: per-coefficient float divide → multiply.
-    let mut inv_lq = [0.0f32; 64];
-    let mut inv_cq = [0.0f32; 64];
-    for i in 0..64 {
-        inv_lq[i] = 1.0 / lq[i] as f32;
-        inv_cq[i] = 1.0 / cq[i] as f32;
-    }
-    let inv_qts: [&[f32; 64]; 3] = [&inv_lq, &inv_cq, &inv_cq];
     let dchs: [&HuffEnc; 3] = [&dc_l, &dc_c, &dc_c];
     let achs: [&HuffEnc; 3] = [&ac_l, &ac_c, &ac_c];
 
-    let bx = bw / 8;
-    let by = bh / 8;
-    for byi in 0..by {
-        for bxi in 0..bx {
-            for comp in 0..3 {
-                let mut block = [0.0f32; 64];
-                for yy in 0..8 {
-                    for xx in 0..8 {
-                        block[yy * 8 + xx] =
-                            planes[comp][(byi * 8 + yy) * bw + (bxi * 8 + xx)] - 128.0;
-                    }
-                }
-                let freq = fdct8x8(&block, &basis);
-                let iqt = inv_qts[comp];
-                let mut q = [0i32; 64];
-                for i in 0..64 {
-                    q[i] = (freq[i] * iqt[i]).round() as i32;
-                }
-                encode_dc(&mut bw_writer, &q, &mut dc_pred[comp], dchs[comp]);
-                encode_ac(
-                    if progressive {
-                        &mut ac_scans[comp]
-                    } else {
-                        &mut bw_writer
-                    },
-                    &q,
-                    achs[comp],
-                );
-            }
-        }
-    }
+    walk(&mut |comp, q| {
+        encode_dc(&mut bw_writer, q, &mut dc_pred[comp], dchs[comp]);
+        encode_ac(
+            if progressive {
+                &mut ac_scans[comp]
+            } else {
+                &mut bw_writer
+            },
+            q,
+            achs[comp],
+        );
+    });
     bw_writer.flush();
     out.extend_from_slice(&bw_writer.buf);
     if progressive {
@@ -1281,6 +1339,14 @@ fn encode_dc(bw: &mut JpegBitWriter, q: &[i32; 64], dc_pred: &mut i32, dch: &Huf
     }
 }
 fn encode_ac(bw: &mut JpegBitWriter, q: &[i32; 64], ach: &HuffEnc) {
+    ac_symbols(q, |sym, v, n| {
+        bw.put_bits(ach.codes[sym], ach.sizes[sym] as u32);
+        if n != 0 {
+            bw.put_bits(v, n)
+        }
+    })
+}
+fn ac_symbols(q: &[i32; 64], mut emit: impl FnMut(usize, u32, u32)) {
     // AC in zigzag order
     let mut run = 0u32;
     for k in 1..64 {
@@ -1290,24 +1356,24 @@ fn encode_ac(bw: &mut JpegBitWriter, q: &[i32; 64], ach: &HuffEnc) {
         } else {
             while run >= 16 {
                 // ZRL (0xF0)
-                bw.put_bits(ach.codes[0xF0], ach.sizes[0xF0] as u32);
+                emit(0xf0, 0, 0);
                 run -= 16;
             }
             let s = magnitude_category(coef);
             let rs = ((run << 4) | s) as usize;
-            bw.put_bits(ach.codes[rs], ach.sizes[rs] as u32);
+
             let v = if coef < 0 {
                 (coef - 1) & ((1 << s) - 1)
             } else {
                 coef
             } as u32;
-            bw.put_bits(v, s);
+            emit(rs, v, s);
             run = 0;
         }
     }
     if run > 0 {
         // EOB (0x00)
-        bw.put_bits(ach.codes[0x00], ach.sizes[0x00] as u32);
+        emit(0, 0, 0);
     }
 }
 

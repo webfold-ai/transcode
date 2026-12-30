@@ -1,11 +1,9 @@
 //! Lossless WebP (VP8L) encoder for RGBA8 input.
 //!
-//! The bitstream is valid VP8L with no predictive transform, no colour cache, and flat
-//! 8-bit prefix codes for the four literal channels. That is correct but not compact: each
-//! pixel costs about four bytes before the RIFF wrapper. Entropy coding (per-image prefix
-//! codes, transforms, colour cache) is the next step if output size matters.
-//!
-//! Enable webp-full for lossy encoding and both decoders.
+//! Compares bounded adaptive VP8L candidates with a flat-code fallback.
+//! The output is lossless even for RGB values under transparent alpha.
+mod compact;
+// Enable webp-full for lossy encoding and both decoders.
 
 /// Encode `pixels` (RGBA8, row-major, `width * height * 4` bytes) as a lossless WebP file.
 pub fn encode(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, String> {
@@ -22,6 +20,12 @@ pub fn encode(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, String>
         ));
     }
 
+    if width as u64 * height as u64 <= 4_194_304 {
+        let packed = compact::encode(width, height, pixels);
+        if packed.len() <= expected + 140 {
+            return Ok(riff_wrap(&packed));
+        }
+    }
     let mut bits = BitWriter::default();
     // VP8L signature, then width-1 and height-1 (14 bits each), alpha hint, version 0.
     bits.put(0x2f, 8);

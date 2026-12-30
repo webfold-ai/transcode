@@ -1,6 +1,7 @@
 //! Floating-point scientific planes. Independent from the web image allowlist.
 mod planes;
-pub use planes::{npy, tiff};
+mod strips;
+pub use planes::{npy, tiff, tiff_page};
 #[derive(Debug, PartialEq)]
 pub struct Plane {
     pub width: usize,

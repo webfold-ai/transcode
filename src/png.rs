@@ -454,7 +454,9 @@ fn hash3(d: &[u8], i: usize) -> usize {
     h & (HASH_SIZE - 1)
 }
 
-/// Greedy LZ77 + single fixed-Huffman block. Produces valid DEFLATE that any
+#[path = "png_dynamic.rs"]
+mod dynamic;
+/// Greedy LZ77 with fixed or dynamic tables. Produces valid DEFLATE that any
 /// conformant decoder (zlib, browsers) accepts.
 fn deflate(data: &[u8]) -> Vec<u8> {
     let mut bw = BitWriter::new();
@@ -464,7 +466,9 @@ fn deflate(data: &[u8]) -> Vec<u8> {
 
     let n = data.len();
     let mut head = vec![-1i32; HASH_SIZE];
-    let mut prev = vec![-1i32; n.max(1)];
+    let mut prev = vec![-1i32; n.clamp(1, WINDOW)];
+    let mut tokens = Vec::new();
+    let adaptive = (64..=4_194_304).contains(&n);
 
     let mut i = 0usize;
     while i < n {
@@ -493,12 +497,15 @@ fn deflate(data: &[u8]) -> Vec<u8> {
                         break;
                     }
                 }
-                cand = prev[c];
+                cand = prev[c % WINDOW];
                 chain -= 1;
             }
         }
 
         if best_len >= MIN_MATCH {
+            if adaptive {
+                tokens.push((best_len as u16, best_dist as u16))
+            }
             // emit <length, distance>
             let (lsym, lextra, lval) = length_to_sym(best_len);
             emit_fixed_litlen(&mut bw, lsym);
@@ -515,27 +522,37 @@ fn deflate(data: &[u8]) -> Vec<u8> {
             while i < end {
                 if i + MIN_MATCH <= n {
                     let h = hash3(data, i);
-                    prev[i] = head[h];
+                    prev[i % WINDOW] = head[h];
                     head[h] = i as i32;
                 }
                 i += 1;
             }
         } else {
+            if adaptive {
+                tokens.push((data[i] as u16, 0))
+            }
             emit_fixed_litlen(&mut bw, data[i] as u16);
             if i + MIN_MATCH <= n {
                 let h = hash3(data, i);
-                prev[i] = head[h];
+                prev[i % WINDOW] = head[h];
                 head[h] = i as i32;
             }
             i += 1;
         }
     }
     emit_fixed_litlen(&mut bw, 256); // end of block
-    bw.finish()
+    let fixed = bw.finish();
+    if adaptive {
+        let candidate = dynamic::encode(&tokens);
+        if candidate.len() < fixed.len() {
+            return candidate;
+        }
+    }
+    fixed
 }
 
 /// zlib-wrap a DEFLATE stream (2-byte header + Adler-32 trailer).
-fn zlib_compress(data: &[u8]) -> Vec<u8> {
+pub(crate) fn zlib_compress(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(0x78); // CMF: CM=8, CINFO=7 (32K window)
     out.push(0x01); // FLG: no dict, check bits make (0x78<<8|0x01)=30721 % 31 == 0

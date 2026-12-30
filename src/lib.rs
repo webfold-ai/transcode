@@ -15,6 +15,7 @@ pub mod av1_frame;
 pub mod av1_intra;
 pub mod av1_obu;
 pub mod codec;
+mod entropy;
 pub mod flac;
 pub mod h264;
 pub mod h264_i4x4;

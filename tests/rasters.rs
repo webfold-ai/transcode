@@ -105,3 +105,59 @@ fn animated_export() {
     }
     assert!(encode_animation(&[(&a, 0)], 0, None).is_err());
 }
+
+#[test]
+fn optimized_jpeg_preserves_samples() {
+    for &(w, h) in &[(1, 1), (37, 23), (128, 83)] {
+        let p: Vec<_> = (0..w * h)
+            .flat_map(|i| [(i % w) as u8, (i / h) as u8, 91, 255])
+            .collect();
+        for quality in [1, 90, 100] {
+            let a = transcode::jpeg::encode(w, h, &p, quality).unwrap();
+            let b = transcode::jpeg::encode_optimized(w, h, &p, quality).unwrap();
+            assert!(b.len() < a.len());
+            assert_eq!(
+                transcode::jpeg::decode(&a).unwrap().pixels,
+                transcode::jpeg::decode(&b).unwrap().pixels
+            );
+        }
+    }
+}
+
+// libtiff fixture. Four pages with identical unsigned sample patterns, scaled
+// to float on page 4. Covers row and tile padding and LZW width changes.
+#[test]
+fn independent_tiff_pages() {
+    let data = include_bytes!("rasters/planes.tif");
+    for page in 0..4 {
+        let p = transcode::scientific::tiff_page(data, page, 1015).unwrap();
+        assert_eq!((p.width, p.height), (35, 29));
+        for (i, &v) in p.samples.iter().enumerate() {
+            let expected = ((i * i + 5 * i) & 65535) as f64;
+            assert_eq!(
+                v,
+                if page == 3 {
+                    expected / 4. - 333.
+                } else {
+                    expected
+                }
+            );
+        }
+    }
+    assert!(transcode::scientific::tiff_page(data, 4, 1015).is_err());
+    assert!(transcode::scientific::tiff_page(data, 2, 1014).is_err());
+}
+#[test]
+fn npy_column_major_half() {
+    let h = b"{'shape': (2, 3), 'descr': '<f2', 'fortran_order': True, }\n";
+    let mut d = b"\x93NUMPY\x01\0".to_vec();
+    d.extend((h.len() as u16).to_le_bytes());
+    d.extend(h);
+    for x in [0x3c00u16, 0x4400, 0x4000, 0x4500, 0x4200, 0x4600] {
+        d.extend(x.to_le_bytes())
+    }
+    assert_eq!(
+        transcode::scientific::npy(&d, 6).unwrap().samples,
+        [1., 2., 3., 4., 5., 6.]
+    );
+}

@@ -23,7 +23,7 @@ encoder. Round-trip and external-decoder checks are listed in the Verification s
 |---|:--:|:--:|---|
 | PNG | Standard PNG depths, Adam7, tRNS | RGB8, RGBA8, indexed | Decoding produces straight RGBA8, including for 16-bit input |
 | JPEG | Sequential and progressive Huffman DCT | Baseline and four-scan progressive | 8-bit samples only |
-| WebP | Optional VP8/VP8L, first frame | VP8L, optional lossy VP8 and animation | The default lossless writer favours simplicity over compression |
+| WebP | Optional VP8/VP8L, first frame | VP8L, optional lossy VP8 and animation | Adaptive prefixes, left prediction and row copies up to 4 Mi pixels, flat fallback |
 | FITS and PFM | 2D primary FITS and grayscale PFM | FITS -64 | Explicit scientific module, f64 samples. Integer values above 2^53 can lose precision |
 | RIFF WAV | yes | yes | CLI path; 8/16/24/32-bit integer and 32-bit float (ROADMAP.md) |
 | FLAC | yes | yes | Standard `.flac` output (ROADMAP.md) |
@@ -170,6 +170,12 @@ Report vulnerabilities privately. See [SECURITY.md](SECURITY.md). Do not open a 
 
 Use preview::decode_limited with an application pixel cap. The metadata module extracts raw EXIF, XMP and ICC separately. Callers are responsible for treating those bytes as untrusted. Encoders do not implicitly copy them. The scientific module is deliberately separate from preview.
 
-The optional webp-full feature enables the in-tree scalar VP8 codec and VP8L reader. See src/webp/NOTICE.md and LICENSE-MIT in that directory for attribution. It adds no normal Cargo dependencies. Animated WebP export supports full-canvas frames with millisecond durations and a loop count. Still decode returns the first displayed frame. JPEG progressive encoding emits a DC scan and three AC scans. Scientific planes support FITS, PFM, NPY and a restricted TIFF layout. See the module documentation for limitations.
+The optional webp-full feature enables the in-tree scalar VP8 codec and VP8L reader. See src/webp/NOTICE.md and LICENSE-MIT in that directory for attribution. It adds no normal Cargo dependencies. Animated WebP export supports full-canvas frames with millisecond durations and a loop count. Still decode returns the first displayed frame. JPEG progressive encoding emits a DC scan and three AC scans. Scientific planes support FITS, PFM, NPY and single-plane classic TIFF including Deflate, LZW, PackBits, tiles and multiple pages. See the module documentation for limitations.
 
 Run cargo test --locked --all-features and cargo tree --locked --edges normal with and without that feature. The new odd.jpg fixture is a 37 by 23 red/blue gradient exported as a progressive 4:2:0 image. The PNG fixtures are synthetic images with transparency keys or Adam7.
+
+### Compact image output
+
+PNG compares fixed and dynamic Huffman blocks for filtered streams of 64 bytes through 4 MiB. The LZ77 history uses a 32 KiB sliding window. The webp writer compares adaptive VP8L candidates with and without horizontal prediction on inputs up to 4,194,304 pixels. Lossless RGB under transparent alpha is retained. JPEG callers may opt into jpeg::encode_optimized for per-image Huffman tables with identical quantised samples. The original baseline encoder retains its standard tables.
+
+Use scientific::tiff_page for a zero-based classic TIFF directory with one top-left BlackIsZero channel. The libtiff-generated planes.tif fixture covers unsigned PackBits, LZW with integer differencing, tiled Deflate and floating-point predictor 3. Plane::encode_tiff_deflate writes a compressed f64 plane. NPY accepts C and Fortran order, including binary16 input. These APIs enforce sample and layout limits and do not accept arbitrary multidimensional arrays or object deserialisation.
