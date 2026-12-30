@@ -147,6 +147,57 @@ fn crc32c(d: &[u8]) -> u32 {
     }
     !x
 }
+// A shard index is an array of absolute (offset, length) pairs in C order.
+// Entries may occur in a different order in the payload (e.g. Morton order).
+struct Shard {
+    grid: Vec<usize>,
+    first: bool,
+    crc: bool,
+    little: bool,
+}
+fn checked_crc(d: &[u8]) -> R<&[u8]> {
+    let n = d.len().checked_sub(4).ok_or("missing CRC32C")?;
+    check(d[n..] == crc32c(&d[..n]).to_le_bytes())?;
+    Ok(&d[..n])
+}
+impl Shard {
+    fn read(&self, buf: &[u8]) -> R<Vec<std::ops::Range<usize>>> {
+        let count = product(&self.grid, 65536)?;
+        let len = 16 * count + 4 * usize::from(self.crc);
+        let n = buf.len().checked_sub(len).ok_or("truncated shard")?;
+        let (data, index) = if self.first {
+            (len..buf.len(), &buf[..len])
+        } else {
+            (0..n, &buf[n..])
+        };
+        let index = if self.crc { checked_crc(index)? } else { index };
+        let word = |v: &[u8]| {
+            let b = v.try_into().unwrap();
+            if self.little {
+                u64::from_le_bytes(b)
+            } else {
+                u64::from_be_bytes(b)
+            }
+        };
+        let mut spans = Vec::with_capacity(count);
+        let mut allocated = vec![];
+        for pair in index.chunks_exact(16) {
+            let (p, l) = (word(&pair[..8]), word(&pair[8..]));
+            if p == u64::MAX && l == u64::MAX {
+                spans.push(0..0);
+                continue;
+            }
+            let p = usize::try_from(p).map_err(|_| "shard offset")?;
+            let l = usize::try_from(l).map_err(|_| "shard length")?;
+            check(data.contains(&p) && l > 0 && l <= data.end - p)?;
+            spans.push(p..p + l);
+            allocated.push((p, p + l));
+        }
+        allocated.sort_unstable();
+        check(allocated.windows(2).all(|w| w[0].1 <= w[1].0))?;
+        Ok(spans)
+    }
+}
 /// The loader receives a relative chunk key, such as 0.1.2. Only an absent
 /// chunk should return Ok(None). I/O errors must be propagated.
 pub fn zarr_slice(
@@ -156,6 +207,7 @@ pub fn zarr_slice(
     mut load: impl FnMut(&str) -> R<Option<Vec<u8>>>,
 ) -> R<Plane> {
     let m = Value::parse(metadata)?;
+    let mut shard = None;
     let (ty, chunk, sep, prefix, codec, crc) = match m.get("zarr_format")?.number()? {
         2. => {
             check(m.get("order")?.text()? == "C" && matches!(m.get("filters")?, Value::Null))?;
@@ -177,7 +229,7 @@ pub fn zarr_slice(
                 Value::Null => "raw",
                 v => v.get("id")?.text()?,
             };
-            check(matches!(codec, "raw" | "gzip" | "zlib" | "blosc"))?;
+            check(matches!(codec, "raw" | "gzip" | "zlib" | "blosc" | "zstd"))?;
             (ty, m.get("chunks")?.dims()?, sep, false, codec, false)
         }
         3. => {
@@ -215,11 +267,45 @@ pub fn zarr_slice(
                 "64" => 8,
                 _ => return Err("Zarr width".into()),
             };
-            let (first, rest) = m
-                .get("codecs")?
-                .list()?
-                .split_first()
-                .ok_or("missing bytes codec")?;
+            let mut codecs = m.get("codecs")?.list()?;
+            let mut chunk = chunk;
+            if let [single] = codecs {
+                if single.get("name")?.text()? == "sharding_indexed" {
+                    let c = single.get("configuration")?;
+                    let shape = c.get("chunk_shape")?.dims()?;
+                    check(shape.len() == chunk.len() && shape.len() <= 16)?;
+                    let mut grid = vec![];
+                    for (&outer, &inner) in chunk.iter().zip(&shape) {
+                        check(inner > 0 && outer > 0 && outer % inner == 0)?;
+                        grid.push(outer / inner)
+                    }
+                    product(&grid, 65536)?;
+                    let first = match c.get("index_location")?.text()? {
+                        "start" => true,
+                        "end" => false,
+                        _ => return Err("shard index location".into()),
+                    };
+                    let index = c.get("index_codecs")?.list()?;
+                    check(
+                        matches!(index.len(), 1 | 2) && index[0].get("name")?.text()? == "bytes",
+                    )?;
+                    let little = match index[0].get("configuration")?.get("endian")?.text()? {
+                        "little" => true,
+                        "big" => false,
+                        _ => return Err("index endian".into()),
+                    };
+                    check(index.len() == 1 || index[1].get("name")?.text()? == "crc32c")?;
+                    shard = Some(Shard {
+                        grid,
+                        first,
+                        little,
+                        crc: index.len() == 2,
+                    });
+                    codecs = c.get("codecs")?.list()?;
+                    chunk = shape;
+                }
+            }
+            let (first, rest) = codecs.split_first().ok_or("missing bytes codec")?;
             check(first.get("name")?.text()? == "bytes")?;
             let le = match first.get("configuration").and_then(|c| c.get("endian")) {
                 Ok(v) => match v.text()? {
@@ -236,7 +322,7 @@ pub fn zarr_slice(
                 check(!crc)?;
                 match c.get("name")?.text()? {
                     "crc32c" => crc = true,
-                    name @ ("blosc" | "gzip") if codec == "raw" => codec = name,
+                    name @ ("blosc" | "gzip" | "zstd") if codec == "raw" => codec = name,
                     _ => return Err("unsupported Zarr codec sequence".into()),
                 }
             }
@@ -250,28 +336,68 @@ pub fn zarr_slice(
         Value::Null => None,
         x => Some(x.number()?),
     };
+    let mut cached = None;
+    let mut fetched = 0usize;
     a.chunks(&chunk, fill.unwrap_or(0.), |key, _, bytes| {
-        let key = key
+        let mut inner = 0;
+        let path = key
             .iter()
-            .map(usize::to_string)
+            .enumerate()
+            .map(|(axis, &i)| {
+                let step = shard.as_ref().map_or(1, |s| s.grid[axis]);
+                inner = inner * step + i % step;
+                (i / step).to_string()
+            })
             .collect::<Vec<_>>()
             .join(sep);
-        let key = if prefix { format!("c{sep}{key}") } else { key };
-        let Some(mut raw) = load(&key)? else {
-            check(fill.is_some())?;
-            return Ok(None);
+        let path = if prefix {
+            format!("c{sep}{path}")
+        } else {
+            path
         };
-        check(raw.len() <= 2 * bytes + 65536)?;
+        let absent = || {
+            check(fill.is_some())?;
+            Ok(None)
+        };
+        let raw;
+        let mut data = if let Some(shard) = &shard {
+            if !matches!(&cached,Some((old,_)) if old==&path) {
+                let entry = if let Some(buf) = load(&path)? {
+                    check(buf.len() <= 64 * 1024 * 1024)?;
+                    fetched += buf.len();
+                    check(fetched <= 512 * 1024 * 1024)?;
+                    let index = shard.read(&buf)?;
+                    Some((buf, index))
+                } else {
+                    None
+                };
+                cached = Some((path, entry))
+            }
+            let Some((buf, index)) = &cached.as_ref().unwrap().1 else {
+                return absent();
+            };
+            let range = index[inner].clone();
+            if range.is_empty() {
+                return absent();
+            }
+            &buf[range]
+        } else {
+            let Some(v) = load(&path)? else {
+                return absent();
+            };
+            raw = v;
+            &raw[..]
+        };
+        check(data.len() <= 2 * bytes + 65536)?;
         if crc {
-            let n = raw.len().checked_sub(4).ok_or("missing CRC32C")?;
-            check(raw[n..] == crc32c(&raw[..n]).to_le_bytes())?;
-            raw.truncate(n)
+            data = checked_crc(data)?
         }
         Ok(Some(match codec {
-            "blosc" => super::blosc::decode(&raw, bytes)?,
-            "gzip" => super::volume::gzip(&raw, bytes)?,
-            "zlib" => crate::png::zlib_decompress(&raw, bytes)?,
-            _ => raw,
+            "blosc" => super::blosc::decode(data, bytes)?,
+            "gzip" => super::volume::gzip(data, bytes)?,
+            "zlib" => crate::png::zlib_decompress(data, bytes)?,
+            "zstd" => wirefold_zstd::decode(data, bytes)?,
+            _ => data.to_vec(),
         }))
     })
 }

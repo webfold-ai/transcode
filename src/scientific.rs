@@ -6,6 +6,8 @@ mod hdf;
 pub use hdf::hdf5_slice;
 mod array;
 mod dicom;
+mod j2k;
+mod jpegls;
 pub use dicom::dicom_frame;
 mod netcdf;
 pub use netcdf::netcdf_slice;

@@ -332,9 +332,11 @@ fn blocks(d: &[u8], layout: &[u8], a: &Array, ids: &[usize], first_grows: bool) 
                 });
             }
             4 => {
-                // Leading unlimited dimension, default index geometry, inline and direct entries.
+                // Leading unlimited dimension, default index geometry, inline, direct and secondary blocks.
                 check(
-                    first_grows && part(layout, p + 1, 5)? == [32, 4, 4, 16, 10] && nblocks <= 52,
+                    first_grows
+                        && part(layout, p + 1, 5)? == [32, 4, 4, 16, 10]
+                        && nblocks <= 65536,
                 )?;
                 let offset = addr(layout, p + 6)?;
                 let h = tail(d, offset)?;
@@ -351,30 +353,55 @@ fn blocks(d: &[u8], layout: &[u8], a: &Array, ids: &[usize], first_grows: bool) 
                         && num(items, 5, 1)? == h[5] as usize
                         && addr(items, 6)? == offset,
                 )?;
-                let mut base = 0;
-                for (j, capacity) in [4, 16, 32].into_iter().enumerate() {
+                for i in 0..nblocks.min(4) {
+                    records.insert(
+                        i,
+                        record(part(items, 14 + i * stride, stride)?, filtered, size)?,
+                    );
+                }
+                let mut base = 4;
+                let ptr = 14 + 4 * stride;
+                // Each tier doubles total capacity, alternating between wider
+                // blocks and more blocks. The first six pointers are direct.
+                for tier in 0usize..=12 {
                     if base >= nblocks {
                         break;
                     }
-                    let tab = if j == 0 {
-                        tail(items, 14)?
+                    let start = (16 << tier) - 16;
+                    let capacity = 16 << tier.div_ceil(2);
+                    let count = 1 << (tier / 2);
+                    let direct = [0, 1, 2, 4];
+                    let (list, first) = if tier < 4 {
+                        (tail(items, ptr)?, direct[tier])
                     } else {
-                        let data = tail(d, addr(items, 14 + 4 * stride + 8 * (j - 1))?)?;
+                        let sb = tail(d, addr(items, ptr + 8 * (tier + 2))?)?;
+                        check(
+                            sb.starts_with(b"EASB\0")
+                                && num(sb, 5, 1)? == h[5] as usize
+                                && addr(sb, 6)? == offset
+                                && num(sb, 14, 4)? == start,
+                        )?;
+                        (tail(sb, 18)?, 0)
+                    };
+                    for j in first..first + count {
+                        if base >= nblocks {
+                            break;
+                        }
+                        let data = tail(d, addr(list, j * 8)?)?;
                         check(
                             data.starts_with(b"EADB\0")
                                 && num(data, 5, 1)? == h[5] as usize
                                 && addr(data, 6)? == offset
-                                && num(data, 14, 4)? == if j == 1 { 0 } else { 48 },
+                                && num(data, 14, 4)? == start + j * capacity,
                         )?;
-                        tail(data, 18)?
-                    };
-                    for i in 0..capacity.min(nblocks - base) {
-                        records.insert(
-                            base + i,
-                            record(part(tab, i * stride, stride)?, filtered, size)?,
-                        );
+                        for i in 0..capacity.min(nblocks - base) {
+                            records.insert(
+                                base + i,
+                                record(part(data, 18 + i * stride, stride)?, filtered, size)?,
+                            );
+                        }
+                        base += capacity
                     }
-                    base += capacity
                 }
             }
             3 => {
@@ -383,17 +410,32 @@ fn blocks(d: &[u8], layout: &[u8], a: &Array, ids: &[usize], first_grows: bool) 
                 check(h.starts_with(b"FAHD\0"))?;
                 let n = addr(h, 8)?;
                 let stride = num(h, 6, 1)?;
-                check(
-                    n == nblocks
-                        && n <= 65536
-                        && n <= 1usize
-                            .checked_shl(num(h, 7, 1)? as u32)
-                            .ok_or("index page")?,
-                )?;
+                check(n == nblocks && n <= 65536 && num(h, 5, 1)? == usize::from(filtered))?;
+                let page = 1usize
+                    .checked_shl(num(h, 7, 1)? as u32)
+                    .ok_or("index page")?;
                 let items = tail(d, addr(h, 16)?)?;
-                check(items.starts_with(b"FADB\0") && addr(items, 6)? == offset)?;
+                check(
+                    items.starts_with(b"FADB\0")
+                        && num(items, 5, 1)? == h[5] as usize
+                        && addr(items, 6)? == offset,
+                )?;
+                let pages = n.div_ceil(page);
+                let bitmap = if pages > 1 {
+                    part(items, 14, pages.div_ceil(8))?
+                } else {
+                    &[]
+                };
                 for i in 0..n {
-                    let r = part(items, 14 + i * stride, stride)?;
+                    let p = i / page;
+                    // A paged data block has a header checksum and one checksum per page.
+                    let extra = if pages > 1 {
+                        check(bitmap[p / 8] & (128 >> (p % 8)) != 0)?;
+                        bitmap.len() + 4 * (1 + p)
+                    } else {
+                        0
+                    };
+                    let r = part(items, 14 + extra + i * stride, stride)?;
                     records.insert(i, record(r, filtered, size)?);
                 }
             }

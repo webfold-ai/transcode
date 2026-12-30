@@ -152,6 +152,7 @@ fn blosc_and_v3() {
     for d in [
         include_bytes!("arrays/lz41.blosc").as_slice(),
         include_bytes!("arrays/lz42.blosc"),
+        include_bytes!("arrays/bz.blosc"),
         include_bytes!("arrays/lz4hc1.blosc"),
         include_bytes!("arrays/zlib1.blosc"),
         include_bytes!("arrays/blosclz0.blosc"),
@@ -213,4 +214,115 @@ fn hdf5_layouts() {
     assert!(hdf5_slice(&bad, "many", 0, 1024).is_err());
     bad[1429] = 0;
     assert!(hdf5_slice(&bad, "growing", 0, 1024).is_err());
+}
+#[test]
+fn sharded_zstd() {
+    use transcode::scientific::zarr_slice;
+    for (meta, data) in [
+        (
+            include_str!("arrays/start.json"),
+            include_bytes!("arrays/start.bin").as_slice(),
+        ),
+        (
+            include_str!("arrays/end.json"),
+            include_bytes!("arrays/end.bin").as_slice(),
+        ),
+    ] {
+        for i in 0..2 {
+            let mut calls = 0;
+            let p = zarr_slice(meta, i, 1024, |key| {
+                assert_eq!(key, "c/0/0/0");
+                calls += 1;
+                Ok(Some(data.to_vec()))
+            })
+            .unwrap();
+            assert_eq!(calls, 1);
+            assert_eq!(p.samples, expected(i));
+        }
+        let mut bad = data.to_vec();
+        let k = if meta.contains("start") {
+            0
+        } else {
+            bad.len() - 1
+        };
+        bad[k] ^= 1;
+        assert!(zarr_slice(meta, 0, 1024, |_| Ok(Some(bad.clone()))).is_err());
+        assert!(zarr_slice(meta, 0, 1024, |_| Ok(Some(vec![0; 83]))).is_err())
+    }
+}
+#[test]
+fn large_chunk_indexes() {
+    let d = include_bytes!("arrays/big.h5").as_slice();
+    for name in ["fixed", "growing"] {
+        for i in 0..4 {
+            let p = hdf5_slice(d, name, i, 4096).unwrap_or_else(|e| panic!("{name} {e}"));
+            assert_eq!(
+                p.samples,
+                (0..1024)
+                    .map(|x| ((i * 1024 + x) % 73) as f64 - 33.)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    for (name, signature, index) in [("fixed", b"FADB", 14), ("growing", b"EASB", 14)] {
+        let mut bad = d.to_vec();
+        let p = d.windows(4).position(|x| x == signature).unwrap();
+        bad[p + index] ^= 128;
+        assert!(hdf5_slice(&bad, name, 0, 4096).is_err());
+    }
+}
+#[test]
+fn predictive_lossless() {
+    for (d, factor) in [
+        (include_bytes!("arrays/ls.dcm").as_slice(), 1.),
+        (include_bytes!("arrays/ls16.dcm").as_slice(), 471.),
+    ] {
+        for i in 0..2 {
+            let p = dicom_frame(d, i, 1024).unwrap();
+            assert_eq!(
+                p.samples,
+                expected(i)
+                    .into_iter()
+                    .map(|x| (x + 60.) * factor * 2. - 5.)
+                    .collect::<Vec<_>>()
+            )
+        }
+        assert!(dicom_frame(&d[..d.len() - 10], 1, 1024).is_err())
+    }
+}
+#[test]
+fn wavelet_lossless() {
+    for (d, factor) in [
+        (include_bytes!("arrays/j2k.dcm").as_slice(), 1.),
+        (include_bytes!("arrays/j2k16.dcm").as_slice(), 471.),
+        (include_bytes!("arrays/wave.dcm").as_slice(), 1.),
+    ] {
+        for i in 0..2 {
+            let p = dicom_frame(d, i, 1024).unwrap_or_else(|e| panic!("{} {i} {e}", d.len()));
+            for (a, b) in p.samples.iter().zip(expected(i)) {
+                assert_eq!(*a, (b + 60.) * factor * 2. - 5., "{} {i}", d.len())
+            }
+        }
+        assert!(dicom_frame(&d[..d.len() - 10], 1, 1024).is_err())
+    }
+}
+
+#[test]
+fn near_lossless_bound() {
+    let d = include_bytes!("arrays/lsnear.dcm");
+    for i in 0..2 {
+        let p = dicom_frame(d, i, 1024).unwrap();
+        assert_eq!(p.samples.len(), 512);
+        // FFmpeg NEAR=1, followed by the fixture's rescale slope of two.
+        for (x, y) in p.samples.iter().zip(expected(i)) {
+            assert!((*x - ((y + 60.) * 2. - 5.)).abs() <= 2.);
+        }
+    }
+    let mut bad = d.to_vec();
+    let pos = bad
+        .windows(22)
+        .position(|s| s == b"1.2.840.10008.1.2.4.81")
+        .unwrap();
+    bad[pos + 21] = b'0';
+    assert!(dicom_frame(&bad, 0, 1024).is_err());
 }

@@ -104,7 +104,7 @@ pub(super) fn decode(d: &[u8], size: usize) -> R<Vec<u8>> {
     }
     let codec = flags >> 5;
     let count = size.div_ceil(block);
-    check(matches!(codec, 0 | 1 | 3) && count <= 65536)?;
+    check(matches!(codec, 0 | 1 | 3 | 4) && count <= 65536)?;
     // Blocks may be written out of order by a threaded compressor.
     let mut offsets = (0..count)
         .map(|i| Ok((word(d, 16 + 4 * i)?, i)))
@@ -131,6 +131,10 @@ pub(super) fn decode(d: &[u8], size: usize) -> R<Vec<u8>> {
             buf = rest;
             if n == len {
                 uncompressed.extend_from_slice(stream)
+            } else if codec == 4 {
+                let bytes = wirefold_zstd::decode(stream, len)?;
+                check(bytes.len() == len)?;
+                uncompressed.extend(bytes)
             } else if codec == 3 {
                 uncompressed.extend(crate::png::zlib_decompress(stream, len)?)
             } else {

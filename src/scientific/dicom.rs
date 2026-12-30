@@ -105,6 +105,14 @@ pub fn dicom_frame(data: &[u8], index: usize, limit: usize) -> R<Plane> {
                         codec = Some(Codec::Deflate);
                         true
                     }
+                    uid @ ("1.2.840.10008.1.2.4.80" | "1.2.840.10008.1.2.4.81") => {
+                        codec = Some(Codec::Ls(uid.ends_with("81")));
+                        true
+                    }
+                    "1.2.840.10008.1.2.4.90" => {
+                        codec = Some(Codec::J2k);
+                        true
+                    }
                     "1.2.840.10008.1.2.4.50" => {
                         codec = Some(Codec::Jpeg);
                         true
@@ -188,6 +196,14 @@ pub fn dicom_frame(data: &[u8], index: usize, limit: usize) -> R<Plane> {
                     decoded = match c {
                         Codec::Rle => rle(&compressed, n, bytes)?,
                         Codec::Deflate => inflate(&compressed, stride)?,
+                        Codec::Ls(near) => {
+                            check(bits == used.div_ceil(8) * 8 && (!near || signed == 0))?;
+                            super::jpegls::decode(&compressed, w, height, used, near)?
+                        }
+                        Codec::J2k => {
+                            check(bits == used.div_ceil(8) * 8)?;
+                            super::j2k::decode(&compressed, w, height, used, signed == 1)?
+                        }
                         Codec::Jpeg => {
                             check(bits == 8 && used == 8 && signed == 0)?;
                             jpeg(&compressed, w, height)?
@@ -228,6 +244,8 @@ pub fn dicom_frame(data: &[u8], index: usize, limit: usize) -> R<Plane> {
 
 #[derive(Clone, Copy)]
 enum Codec {
+    J2k,
+    Ls(bool),
     Rle,
     Deflate,
     Jpeg,
@@ -278,7 +296,10 @@ fn fragments(d: &[u8], frames: usize, index: usize, cap: usize, codec: Codec) ->
                 frame += 1
             }
         }
-        check(frame < frames && (matches!(codec, Codec::Jpeg) || frame == i))?;
+        check(
+            frame < frames
+                && (matches!(codec, Codec::Jpeg | Codec::Ls(_) | Codec::J2k) || frame == i),
+        )?;
         let (buf, tail) = rest[8..].split_at_checked(n).ok_or("short fragment")?;
         if frame == index {
             check(n <= cap - out.len())?;

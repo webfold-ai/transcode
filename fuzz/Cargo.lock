@@ -84,6 +84,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "transcode"
 version = "0.2.0"
+dependencies = [
+ "wirefold-zstd",
+]
 
 [[package]]
 name = "transcode-fuzz"
@@ -92,3 +95,8 @@ dependencies = [
  "libfuzzer-sys",
  "transcode",
 ]
+
+[[package]]
+name = "wirefold-zstd"
+version = "0.1.0"
+source = "git+https://github.com/webfold-ai/wirefold?rev=8033c1ba979f99104c3cfd60c753c02bff80e70e#8033c1ba979f99104c3cfd60c753c02bff80e70e"
