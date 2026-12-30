@@ -26,11 +26,15 @@ jobs:
           case "$code" in
             200) echo 'review=github' >> "$GITHUB_OUTPUT" ;;
             403)
-              echo "::warning::GitHub dependency graph denied access. Checking unchanged manifests and auditing every locked Cargo package."
+              echo "::warning::GitHub dependency graph denied access. Checking dependency declarations and auditing every locked Cargo package."
               # No dependency change may be accepted without native review.
-              git diff --exit-code "$BASE...$HEAD" -- ':(glob)**/Cargo.toml' ':(exclude)Cargo.toml' ':(glob)**/Cargo.lock' ':(glob)**/.cargo/**' ':(glob)**/package*.json' ':(glob)**/requirements*.txt' ':(glob)**/pyproject.toml' ':(glob)**/go.mod' ':(glob)**/go.sum'
+              git diff --exit-code "$BASE...$HEAD" -- ':(glob)**/Cargo.toml' ':(exclude)Cargo.toml' ':(glob)**/Cargo.lock' ':(exclude)fuzz/Cargo.lock' ':(glob)**/.cargo/**' ':(glob)**/package*.json' ':(glob)**/requirements*.txt' ':(glob)**/pyproject.toml' ':(glob)**/go.mod' ':(glob)**/go.sum'
               # A new local feature can change Cargo.toml without changing dependencies.
               git worktree add --detach "$RUNNER_TEMP/base" "$(git merge-base "$BASE" "$HEAD")"
+              # The baseline fuzz lock still identified our local path package as 0.1.0.
+              # Permit exactly that correction. Compare all registry entries byte-for-byte.
+              sed '/^name = "transcode"$/ {n;s/^version = "0\.1\.0"$/version = "0.2.0"/;}' "$RUNNER_TEMP/base/fuzz/Cargo.lock" > "$RUNNER_TEMP/expected.lock"
+              diff -u "$RUNNER_TEMP/expected.lock" fuzz/Cargo.lock
               for tree in "$RUNNER_TEMP/base" "$GITHUB_WORKSPACE"; do
                 cargo metadata --no-deps --manifest-path "$tree/Cargo.toml" --format-version 1 | jq -S '[.packages[] | {name,version,dependencies}]' > "$RUNNER_TEMP/$(basename "$tree").json"
               done
@@ -43,7 +47,7 @@ jobs:
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec
         with:
           fail-on-severity: high
-      - name: Audit unchanged root and fuzz lockfiles
+      - name: Audit root and fuzz lockfiles
         if: steps.graph.outputs.review == 'rustsec'
         run: |
           set -eu

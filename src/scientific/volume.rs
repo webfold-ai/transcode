@@ -451,3 +451,88 @@ pub fn nrrd(d: &[u8], limit: usize) -> Result<VolumeReader<'_>, String> {
         geometry: Geometry::Nrrd(original),
     })
 }
+
+/// NRRD world coordinates in the file's declared space and units.
+/// A None direction represents a non-spatial axis, e.g. a sequence index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NrrdSpace {
+    pub origin: [f64; 3],
+    pub directions: Vec<Option<[f64; 3]>>,
+}
+impl NrrdSpace {
+    /// Integer indices denote sample centres. Fractional coordinates are allowed.
+    pub fn point(&self, indices: &[f64]) -> Result<[f64; 3], String> {
+        if indices.len() != self.directions.len() || indices.iter().any(|x| !x.is_finite()) {
+            return Err("invalid NRRD coordinates".into());
+        }
+        let mut out = self.origin;
+        for (v, &x) in self.directions.iter().zip(indices) {
+            if let Some(d) = v {
+                for i in 0..3 {
+                    out[i] += x * d[i]
+                }
+            }
+        }
+        if out.iter().all(|x| x.is_finite()) {
+            Ok(out)
+        } else {
+            Err("NRRD coordinate overflow".into())
+        }
+    }
+}
+impl VolumeReader<'_> {
+    /// Require explicit three-dimensional origin and axis directions. No guessed orientation.
+    pub fn nrrd_space(&self) -> Result<NrrdSpace, String> {
+        let Geometry::Nrrd(fields) = &self.geometry else {
+            return Err("expected NRRD".into());
+        };
+        if fields.get("space dimension").is_some_and(|s| s != "3") {
+            return Err("expected 3D NRRD space".into());
+        }
+        fn vector(s: &str) -> Result<([f64; 3], &str), String> {
+            let (body, rest) = s
+                .strip_prefix('(')
+                .and_then(|v| v.split_once(')'))
+                .ok_or("NRRD vector syntax")?;
+            let mut parts = body.split(',');
+            let mut v = [0.; 3];
+            for x in &mut v {
+                *x = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .filter(|x| x.is_finite())
+                    .ok_or("invalid NRRD value")?;
+            }
+            if parts.next().is_some() || rest.starts_with(|c: char| !c.is_whitespace()) {
+                return Err("bad NRRD vector".into());
+            }
+            Ok((v, rest.trim_start()))
+        }
+        let (origin, extra) = vector(fields.get("space origin").ok_or("missing NRRD origin")?)?;
+        if !extra.is_empty() {
+            return Err("extra NRRD origin".into());
+        }
+        let mut s = fields
+            .get("space directions")
+            .ok_or("missing NRRD directions")?
+            .as_str();
+        let mut directions = Vec::with_capacity(self.dims.len());
+        for _ in &self.dims {
+            if s.split_whitespace()
+                .next()
+                .is_some_and(|v| v.eq_ignore_ascii_case("none"))
+            {
+                directions.push(None);
+                s = s[4..].trim_start()
+            } else {
+                let (v, rest) = vector(s)?;
+                directions.push(Some(v));
+                s = rest
+            }
+        }
+        if !s.is_empty() {
+            return Err("extra NRRD directions".into());
+        }
+        Ok(NrrdSpace { origin, directions })
+    }
+}

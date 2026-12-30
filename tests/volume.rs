@@ -119,3 +119,26 @@ fn retain_case_sensitive_space_fields() {
     assert_eq!(meta["space origin"], "(2,1,0)");
     assert_eq!(v.slice(1).unwrap().samples, [66.]);
 }
+#[test]
+fn direction_vectors_in_storage_order() {
+    use transcode::scientific::nrrd;
+    let data = |dirs: &str| {
+        format!("NRRD0005\ntype: uint8\nencoding: raw\ndimension: 4\nsizes: 1 1 1 2\nspace: LPS\nspace origin: (10, -1, 2)\nspace directions: {dirs}\n\nAB")
+    };
+    let dirs = "(0, 2, 0) (-1,0,0) (0,0,-3) none";
+    let space = nrrd(data(dirs).as_bytes(), 2)
+        .unwrap()
+        .nrrd_space()
+        .unwrap();
+    assert_eq!(space.point(&[2., 1., 0.5, 99.]).unwrap(), [9., 3., 0.5]);
+    assert_eq!(space.directions[3], None);
+    assert!(space.point(&[0.; 3]).is_err());
+    for s in [
+        "(nan,1,2) none none none",
+        "(1,2,3) none none",
+        "none none none none none",
+        "(1,2,3)none none none",
+    ] {
+        assert!(nrrd(data(s).as_bytes(), 2).unwrap().nrrd_space().is_err());
+    }
+}
