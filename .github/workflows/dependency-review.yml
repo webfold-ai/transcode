@@ -1,25 +1,54 @@
 name: Dependency review
-
-# Fails a pull request that adds a dependency with a known high-severity vulnerability.
-# GitHub's dependency graph must be enabled for the repository. For private repositories
-# this also requires GitHub Advanced Security.
-
-on:
-  pull_request:
-
+on: pull_request
 permissions:
   contents: read
-
 jobs:
   dependency-review:
     name: Dependency review
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Check dependency graph availability
+        id: graph
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          code=$(curl --silent --show-error --max-time 30 --retry 2 \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            -o /dev/null -w '%{http_code}' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/dependency-graph/compare/$BASE...$HEAD")
+          case "$code" in
+            200) echo 'review=github' >> "$GITHUB_OUTPUT" ;;
+            403)
+              echo "::warning::GitHub dependency graph denied access. Checking unchanged manifests and auditing every locked Cargo package."
+              # No dependency change may be accepted without native review.
+              git diff --exit-code "$BASE...$HEAD" -- ':(glob)**/Cargo.toml' ':(exclude)Cargo.toml' ':(glob)**/Cargo.lock' ':(glob)**/.cargo/**' ':(glob)**/package*.json' ':(glob)**/requirements*.txt' ':(glob)**/pyproject.toml' ':(glob)**/go.mod' ':(glob)**/go.sum'
+              # A new local feature can change Cargo.toml without changing dependencies.
+              git worktree add --detach "$RUNNER_TEMP/base" "$(git merge-base "$BASE" "$HEAD")"
+              for tree in "$RUNNER_TEMP/base" "$GITHUB_WORKSPACE"; do
+                cargo metadata --no-deps --manifest-path "$tree/Cargo.toml" --format-version 1 | jq -S '[.packages[] | {name,version,dependencies}]' > "$RUNNER_TEMP/$(basename "$tree").json"
+              done
+              diff -u "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/$(basename "$GITHUB_WORKSPACE").json"
+              echo 'review=rustsec' >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Dependency graph returned $code"; exit 1 ;;
+          esac
       - name: Review dependency changes
-        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        if: steps.graph.outputs.review == 'github'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec
         with:
           fail-on-severity: high
+      - name: Audit unchanged root and fuzz lockfiles
+        if: steps.graph.outputs.review == 'rustsec'
+        run: |
+          set -eu
+          cargo install --locked cargo-audit
+          for manifest in Cargo.toml fuzz/Cargo.toml; do
+            cargo metadata --locked --format-version=1 --manifest-path "$manifest" >/dev/null
+            cargo audit --deny warnings --file "$(dirname "$manifest")/Cargo.lock"
+          done

@@ -1,4 +1,4 @@
-//! Scalar planes in storage order. No coordinate transforms or external files.
+//! Scalar planes in storage order. Spatial metadata is separate from storage order. No external files.
 use super::{planes::plane, size, Plane};
 use crate::png::{crc32, inflate_exact};
 use std::borrow::Cow;
@@ -78,21 +78,79 @@ impl Volume {
     }
 }
 
-/// NIfTI-1 single-file .nii or single-member .nii.gz. Zero-based plane z + depth*t.
-/// Limit counts all samples. Coordinates are voxel indices.
+/// Maps zero-based voxel centre coordinates to the named world space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Affine {
+    pub code: i32,
+    pub rows: [[f64; 4]; 3],
+}
+impl Affine {
+    pub fn point(&self, x: f64, y: f64, z: f64) -> [f64; 3] {
+        self.rows.map(|[a, b, c, d]| a * x + b * y + c * z + d)
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Geometry {
+    Nifti {
+        version: u8,
+        spacing: [f64; 4],
+        units: u8,
+        qform: Option<Affine>,
+        sform: Option<Affine>,
+        time_offset: f64,
+    },
+    // Preserve all NRRD fields including direction vectors, units, nonspatial axes,
+    // reference frames and axis kinds. Values retain case and original units.
+    Nrrd(std::collections::BTreeMap<String, String>),
+}
+/// Borrows uncompressed data. Compressed volumes inflate once per reader.
+/// No external file resolution. The limit applies to the entire scalar dataset.
+pub struct VolumeReader<'a> {
+    data: Cow<'a, [u8]>,
+    offset: usize,
+    dims: Vec<usize>,
+    kind: u8,
+    b: usize,
+    le: bool,
+    slope: f64,
+    intercept: f64,
+    geometry: Geometry,
+}
+impl VolumeReader<'_> {
+    pub fn geometry(&self) -> &Geometry {
+        &self.geometry
+    }
+    pub fn dimensions(&self) -> &[usize] {
+        &self.dims
+    }
+    pub fn slice(&self, index: usize) -> Result<Plane, String> {
+        let v = Volume::new(&self.dims, index, 25_000_000)?;
+        let mut out = v.read(&self.data[self.offset..], self.kind, self.b, self.le)?;
+        if self.slope != 1. || self.intercept != 0. {
+            for x in &mut out.samples {
+                *x = *x * self.slope + self.intercept;
+            }
+        }
+        Ok(out)
+    }
+}
 pub fn nifti_slice(input: &[u8], slice: usize, limit: usize) -> Result<Plane, String> {
+    nifti(input, limit)?.slice(slice)
+}
+/// NIfTI-1 / NIfTI-2 single-file, raw or single-member gzip. Both transforms
+/// are retained. A missing transform never gets replaced with an assumed identity.
+pub fn nifti(input: &[u8], limit: usize) -> Result<VolumeReader<'_>, String> {
     let d = if input.starts_with(&[31, 139]) {
         Cow::Owned(gzip(input, HEADER + 8 * limit.min(25_000_000))?)
     } else {
         Cow::Borrowed(input)
     };
-    if d.len() < 352 || &d[344..348] != b"n+1\0" {
-        return Err("NIfTI-1 single-file header".into());
-    }
-    let le = match u32::from_le_bytes(d[..4].try_into().unwrap()) {
-        348 => true,
-        v if v.swap_bytes() == 348 => false,
-        _ => return Err("NIfTI header size".into()),
+    let header = u32::from_le_bytes(d.get(..4).ok_or("short NIfTI")?.try_into().unwrap());
+    let le = matches!(header, 348 | 540);
+    let v2 = match if le { header } else { header.swap_bytes() } {
+        348 if d.len() >= 352 && &d[344..348] == b"n+1\0" => false,
+        540 if d.len() >= 544 && &d[4..12] == b"n+2\0\r\n\x1a\n" => true,
+        _ => return Err("NIfTI single-file header".into()),
     };
     let short = |i: usize| {
         let a = [d[i], d[i + 1]];
@@ -102,23 +160,46 @@ pub fn nifti_slice(input: &[u8], slice: usize, limit: usize) -> Result<Plane, St
             i16::from_be_bytes(a)
         }
     };
-    let float = |i: usize| {
+    let int = |i: usize| {
         let a = d[i..i + 4].try_into().unwrap();
         if le {
-            f32::from_le_bytes(a)
+            i32::from_le_bytes(a)
         } else {
-            f32::from_be_bytes(a)
+            i32::from_be_bytes(a)
         }
     };
-    let rank = short(40);
+    let long = |i: usize| {
+        let a = d[i..i + 8].try_into().unwrap();
+        if le {
+            i64::from_le_bytes(a)
+        } else {
+            i64::from_be_bytes(a)
+        }
+    };
+    let number = |i: usize, j: usize, k: usize| {
+        if v2 {
+            f64::from_bits(long(j + 8 * k) as u64)
+        } else {
+            f32::from_bits(int(i + 4 * k) as u32) as f64
+        }
+    };
+    let dim = |k: usize| {
+        if v2 {
+            long(16 + k * 8)
+        } else {
+            short(40 + k * 2) as i64
+        }
+    };
+    let rank = dim(0);
     if !(2..=4).contains(&rank) {
         return Err("NIfTI dimensions".into());
     }
-    let dims = (0..rank as usize)
-        .map(|i| short(42 + 2 * i).max(0) as usize)
-        .collect::<Vec<_>>();
-    let v = Volume::new(&dims, slice, limit)?;
-    let (kind, b) = match short(70) {
+    let dims = (1..=rank as usize)
+        .map(|i| usize::try_from(dim(i)).map_err(|_| "NIfTI dimension overflow"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let v = Volume::new(&dims, 0, limit)?;
+    let dtype = if v2 { 12 } else { 70 };
+    let (kind, b) = match short(dtype) {
         2 => (b'u', 1),
         4 => (b'i', 2),
         8 => (b'i', 4),
@@ -131,34 +212,135 @@ pub fn nifti_slice(input: &[u8], slice: usize, limit: usize) -> Result<Plane, St
         1280 => (b'u', 8),
         _ => return Err("NIfTI scalar type".into()),
     };
-    let off = float(108);
-    if short(72) != 8 * b || !(352.0..=HEADER as f32).contains(&off) || off.fract() != 0. {
-        return Err("NIfTI bitpix or vox_offset".into());
+    let off = if v2 {
+        long(168) as f64
+    } else {
+        number(108, 0, 0)
+    };
+    let start = if v2 { 544. } else { 352. };
+    if short(dtype + 2) != 8 * b as i16
+        || !(start..=HEADER as f64).contains(&off)
+        || off.fract() != 0.
+        || d.len() != off as usize + v.count * b
+    {
+        return Err("NIfTI payload or bitpix".into());
     }
-    let mut out = v.read(
-        d.get(off as usize..).ok_or("NIfTI vox_offset")?,
-        kind,
-        b as usize,
-        le,
+    let slope = number(112, 176, 0);
+    let (slope, intercept) = if slope == 0. {
+        (1., 0.)
+    } else {
+        (slope, number(116, 184, 0))
+    };
+    let spacing: [f64; 4] = std::array::from_fn(|i| number(76, 104, i + 1));
+    let time_offset = number(136, 216, 0);
+    if !slope.is_finite()
+        || !intercept.is_finite()
+        || !time_offset.is_finite()
+        || spacing.iter().any(|x| !x.is_finite())
+    {
+        return Err("nonfinite NIfTI metadata".into());
+    }
+    let units = if v2 {
+        u8::try_from(int(500)).map_err(|_| "NIfTI units")?
+    } else {
+        d[123]
+    };
+    let code = |k: usize| {
+        if v2 {
+            int(344 + 4 * k)
+        } else {
+            short(252 + 2 * k) as i32
+        }
+    };
+    let affine = |code: i32, rows: [[f64; 4]; 3]| -> Result<Option<Affine>, String> {
+        if code == 0 {
+            return Ok(None);
+        }
+        if code < 0 || rows.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("invalid NIfTI transform".into());
+        }
+        Ok(Some(Affine { code, rows }))
+    };
+    let sform = affine(
+        code(1),
+        std::array::from_fn(|i| std::array::from_fn(|j| number(280, 400, 4 * i + j))),
     )?;
-    let slope = float(112) as f64;
-    if slope != 0. {
-        let intercept = float(116) as f64;
-        if !slope.is_finite() || !intercept.is_finite() {
-            return Err("NIfTI scaling".into());
+    let qform = if code(0) == 0 {
+        None
+    } else {
+        let q = |k| number(256, 352, k);
+        let (mut x, mut y, mut z) = (q(0), q(1), q(2));
+        let norm = x * x + y * y + z * z;
+        let sign = number(76, 104, 0);
+        if !(0.0..=1.000001).contains(&norm)
+            || !matches!(sign, -1. | 0. | 1.)
+            || spacing[..3].iter().any(|&v| v <= 0.)
+        {
+            return Err("NIfTI quaternion or spacing".into());
         }
-        if slope != 1. || intercept != 0. {
-            for x in &mut out.samples {
-                *x = *x * slope + intercept;
-            }
-        }
-    }
-    Ok(out)
+        let a = if 1. - norm < 1e-7 {
+            let r = norm.sqrt();
+            x /= r;
+            y /= r;
+            z /= r;
+            0.
+        } else {
+            (1. - norm).sqrt()
+        };
+        let [sx, sy, sz, _] = spacing;
+        let sz = if sign < 0. { -sz } else { sz };
+        affine(
+            code(0),
+            [
+                [
+                    (1. - 2. * (y * y + z * z)) * sx,
+                    2. * (x * y - a * z) * sy,
+                    2. * (x * z + a * y) * sz,
+                    q(3),
+                ],
+                [
+                    2. * (x * y + a * z) * sx,
+                    (1. - 2. * (x * x + z * z)) * sy,
+                    2. * (y * z - a * x) * sz,
+                    q(4),
+                ],
+                [
+                    2. * (x * z - a * y) * sx,
+                    2. * (y * z + a * x) * sy,
+                    (1. - 2. * (x * x + y * y)) * sz,
+                    q(5),
+                ],
+            ],
+        )?
+    };
+    let geometry = Geometry::Nifti {
+        version: if v2 { 2 } else { 1 },
+        spacing,
+        units,
+        qform,
+        sform,
+        time_offset,
+    };
+    Ok(VolumeReader {
+        data: d,
+        offset: off as usize,
+        dims,
+        kind,
+        b,
+        le,
+        slope,
+        intercept,
+        geometry,
+    })
 }
 
 /// Inline NRRD, first axis fastest. Flatten trailing axes for the zero-based
 /// slice. Limits cover the entire volume, including unselected slices.
 pub fn nrrd_slice(d: &[u8], slice: usize, limit: usize) -> Result<Plane, String> {
+    nrrd(d, limit)?.slice(slice)
+}
+pub fn nrrd(d: &[u8], limit: usize) -> Result<VolumeReader<'_>, String> {
+    let mut original = std::collections::BTreeMap::new();
     let mut lines = d[..d.len().min(HEADER)].split_inclusive(|&v| v == b'\n');
     let magic = lines.next().ok_or("NRRD header")?;
     if !magic.starts_with(b"NRRD000")
@@ -186,6 +368,7 @@ pub fn nrrd_slice(d: &[u8], slice: usize, limit: usize) -> Result<Plane, String>
             continue;
         }
         let key = key.trim().to_ascii_lowercase();
+        original.insert(key.clone(), value.trim().to_owned());
         match key.as_str() {
             "data file" | "datafile" | "block size" | "blocksize" => {
                 return Err("unsupported NRRD storage".into())
@@ -216,7 +399,7 @@ pub fn nrrd_slice(d: &[u8], slice: usize, limit: usize) -> Result<Plane, String>
     if get("dimension")?.parse::<usize>().ok() != Some(dims.len()) {
         return Err("NRRD rank".into());
     }
-    let v = Volume::new(&dims, slice, limit)?;
+    let v = Volume::new(&dims, 0, limit)?;
     let (kind, b) = match get("type")? {
         "signed char" | "int8" | "int8_t" => (b'i', 1),
         "uchar" | "unsigned char" | "uint8" | "uint8_t" => (b'u', 1),
@@ -247,9 +430,24 @@ pub fn nrrd_slice(d: &[u8], slice: usize, limit: usize) -> Result<Plane, String>
         _ => return Err("NRRD byte order".into()),
     };
     let raw = &d[offset..];
-    match get("encoding")? {
-        "raw" => v.read(raw, kind, b, le),
-        "gzip" | "gz" => v.read(&gzip(raw, v.count * b)?, kind, b, le),
-        _ => Err("unsupported NRRD encoding".into()),
+
+    let data = match get("encoding")? {
+        "raw" => Cow::Borrowed(raw),
+        "gzip" | "gz" => Cow::Owned(gzip(raw, v.count * b)?),
+        _ => return Err("unsupported NRRD encoding".into()),
+    };
+    if data.len() != v.count * b {
+        return Err("NRRD payload size".into());
     }
+    Ok(VolumeReader {
+        data,
+        offset: 0,
+        dims,
+        kind,
+        b,
+        le,
+        slope: 1.,
+        intercept: 0.,
+        geometry: Geometry::Nrrd(original),
+    })
 }

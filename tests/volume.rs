@@ -76,3 +76,46 @@ fn swapped_header_and_floats() {
         assert!(nifti_slice(&invalid, 0, 2).is_err());
     }
 }
+/// NiBabel 5.5.0, qform scanner rotation + left-handed z, separate MNI sform.
+#[test]
+fn nifti_two_world_coordinates_and_reused_inflate() {
+    use transcode::scientific::{nifti, Geometry};
+    let d = include_bytes!("volume/spatial.nii.gz");
+    let v = nifti(d, 24).unwrap();
+    assert_eq!(v.dimensions(), [3, 2, 2, 2]);
+    let Geometry::Nifti {
+        version,
+        units,
+        qform: Some(q),
+        sform: Some(s),
+        time_offset,
+        ..
+    } = v.geometry()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (*version, *units, q.code, s.code, *time_offset),
+        (2, 10, 1, 4, 2.)
+    );
+    assert_eq!(s.point(1., 1., 1.), [15., -5., -4.]);
+    for (a, b) in q.point(1., 1., 1.).into_iter().zip([1., 7., 1.]) {
+        assert!((a - b).abs() < 1e-8);
+    }
+    assert_eq!(v.slice(0).unwrap().samples, [-2., 0., 2., 4., 6., 8.]);
+    assert_eq!(v.slice(3).unwrap().samples, [34., 36., 38., 40., 42., 44.]);
+    assert!(v.slice(4).is_err());
+    assert!(nifti(d, 23).is_err());
+}
+#[test]
+fn retain_case_sensitive_space_fields() {
+    use transcode::scientific::{nrrd, Geometry};
+    let bytes=b"NRRD0005\ntype: uchar\nencoding: raw\ndimension: 3\nsizes: 1 1 2\nspace: RAS\nspace origin: (2,1,0)\nspace directions: (1,0,0) (0,1,0) (0,0,3)\n\nAB";
+    let v = nrrd(bytes, 2).unwrap();
+    let Geometry::Nrrd(meta) = v.geometry() else {
+        panic!()
+    };
+    assert_eq!(meta["space"], "RAS");
+    assert_eq!(meta["space origin"], "(2,1,0)");
+    assert_eq!(v.slice(1).unwrap().samples, [66.]);
+}
