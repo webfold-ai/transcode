@@ -1,4 +1,11 @@
 //! Floating-point scientific planes. Independent from the web image allowlist.
+mod zarr;
+pub use zarr::{ome_level, zarr_slice, OmeLevel};
+mod hdf;
+pub use hdf::hdf5_slice;
+mod array;
+mod dicom;
+pub use dicom::dicom_frame;
 mod netcdf;
 pub use netcdf::netcdf_slice;
 mod mrc;

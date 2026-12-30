@@ -81,6 +81,9 @@ impl<'a> Cursor<'a> {
 /// The limit is for all samples in that variable. Apply explicit missing/fill
 /// markers before scale_factor and add_offset. No implicit CF coordinate mapping.
 pub fn netcdf_slice(data: &[u8], name: &str, index: usize, limit: usize) -> R<Plane> {
+    if data.starts_with(b"\x89HDF\r\n\x1a\n") {
+        return super::hdf::read(data, name, index, limit, true);
+    }
     let mut r = Cursor {
         data: &data[..data.len().min(4 * 1024 * 1024)],
         pos: 0,

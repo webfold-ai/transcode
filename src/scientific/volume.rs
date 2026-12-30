@@ -4,7 +4,7 @@ use crate::png::{crc32, inflate_exact};
 use std::borrow::Cow;
 
 const HEADER: usize = 65536;
-fn gzip(d: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+pub(super) fn gzip(d: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     if d.len() < 18 || !d.starts_with(&[31, 139, 8]) || d[3] & 0xe0 != 0 {
         return Err("gzip header".into());
     }
