@@ -4,11 +4,11 @@
 
 [![CI](https://github.com/webfold-ai/transcode/actions/workflows/ci.yml/badge.svg)](https://github.com/webfold-ai/transcode/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/webfold-ai/transcode/badge)](https://scorecard.dev/viewer/?uri=github.com/webfold-ai/transcode)
-Rust code that decodes and encodes audio, image and video formats (PNG, JPEG, FLAC, AAC, H.264 and others), written from scratch with no C libraries.
+Rust code that decodes and encodes audio, image and video formats (PNG, JPEG, FLAC, AAC, H.264 and others) with no C libraries.
 
 ## Status
 
-0.1.0, pre-release. There is no release yet; use it from git. Some formats work in both directions and others are partial or encode-only. The table under "What works today" and [ROADMAP.md](ROADMAP.md) are the authoritative status. Nothing here claims conformance with a specification beyond what the tests check. The library uses only `std`: no ffmpeg, libpng, libjpeg, zlib or other C libraries at runtime.
+0.1.0, pre-release. There is no release yet; use it from git. Some formats work in both directions and others are partial or encode-only. The table under "What works today" and [ROADMAP.md](ROADMAP.md) are the authoritative status. Nothing here claims conformance with a specification beyond what the tests check. The default library uses only `std`. It needs no ffmpeg, libpng, libjpeg, zlib or other C libraries at runtime.
 
 ## What it does
 
@@ -21,9 +21,10 @@ encoder. Round-trip and external-decoder checks are listed in the Verification s
 
 | Format | Decode | Encode | Notes |
 |---|:--:|:--:|---|
-| PNG | RGBA8 | RGBA8 | 8-bit, non-interlaced only (`src/png.rs`) |
-| JPEG | Baseline | Baseline | Sequential Huffman only. Progressive files return an error (`src/jpeg.rs`) |
-| WebP | - | Lossless (VP8L) | Encoder output has no predictive transforms or colour cache, so files are large (`src/webp.rs`) |
+| PNG | Standard PNG depths, Adam7, tRNS | RGB8, RGBA8, indexed | Decoding produces straight RGBA8, including for 16-bit input |
+| JPEG | Sequential and progressive Huffman DCT | Baseline and four-scan progressive | 8-bit samples only |
+| WebP | Optional VP8/VP8L, first frame | VP8L, optional lossy VP8 and animation | The default lossless writer favours simplicity over compression |
+| FITS and PFM | 2D primary FITS and grayscale PFM | FITS -64 | Explicit scientific module, f64 samples. Integer values above 2^53 can lose precision |
 | RIFF WAV | yes | yes | CLI path; 8/16/24/32-bit integer and 32-bit float (ROADMAP.md) |
 | FLAC | yes | yes | Standard `.flac` output (ROADMAP.md) |
 | SLAC | yes | yes | This crate's own lossless container (ROADMAP.md) |
@@ -132,7 +133,7 @@ from a synthetic tone. Read that file before quoting any number.
 ## Scope and non-goals
 
 - It is not a conformance-tested or vendor-licensed codec product.
-- Progressive JPEG, interlaced PNG, WebP decoding, lossy WebP, Opus decoding and H.264 or AV1 decoding are not supported (see the table).
+- Opus decoding and H.264 or AV1 decoding are not supported (see the table).
 - AV1 and H.264 encoders are limited, as described in the table.
 - Fuzz coverage is short runs only. No long campaign has been done.
 - Performance numbers in [BENCHMARKS.md](BENCHMARKS.md) come from one machine and a mostly synthetic signal.
@@ -163,4 +164,12 @@ Each format follows a published specification. [docs/STANDARDS.md](docs/STANDARD
 
 ## Security contact
 
-Report vulnerabilities privately. See [SECURITY.md](SECURITY.md). Do not open a public issue. The crate forbids `unsafe` code and has no runtime dependencies.
+Report vulnerabilities privately. See [SECURITY.md](SECURITY.md). Do not open a public issue. The crate forbids `unsafe` code and has no default runtime dependencies.
+
+## Raster boundaries
+
+Use preview::decode_limited with an application pixel cap. The metadata module extracts raw EXIF, XMP and ICC separately. Callers are responsible for treating those bytes as untrusted. Encoders do not implicitly copy them. The scientific module is deliberately separate from preview.
+
+The optional webp-full feature enables the in-tree scalar VP8 codec and VP8L reader. See src/webp/NOTICE.md and LICENSE-MIT in that directory for attribution. It adds no normal Cargo dependencies. Animated WebP export supports full-canvas frames with millisecond durations and a loop count. Still decode returns the first displayed frame. JPEG progressive encoding emits a DC scan and three AC scans. Scientific planes support FITS, PFM, NPY and a restricted TIFF layout. See the module documentation for limitations.
+
+Run cargo test --locked --all-features and cargo tree --locked --edges normal with and without that feature. The new odd.jpg fixture is a 37 by 23 red/blue gradient exported as a progressive 4:2:0 image. The PNG fixtures are synthetic images with transparency keys or Adam7.

@@ -9,7 +9,7 @@ version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
-description = "Pure-Rust, std-only audio, image and video codec crate. Decoders and encoders are from scratch; no ffmpeg, libpng, libjpeg or other C libraries."
+description = "Pure-Rust, std-only audio, image and video codec crate. No ffmpeg, libpng, libjpeg or other C libraries."
 repository = "https://github.com/webfold-ai/transcode"
 readme = "README.md"
 keywords = ["codec", "audio", "image", "video"]
@@ -25,8 +25,14 @@ path = "src/main.rs"
 [profile.release]
 opt-level = 3
 
+[features]
+default = []
+webp-full = []
+
+[dependencies]
+
 [dev-dependencies]
-# Independent WebP decoder, used only to verify the encoder's output in tests.
+# External WebP decoder, used only to verify the encoder's output in tests.
 image-webp = "0.2.4"
 
 [lints.clippy]
