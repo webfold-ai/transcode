@@ -1,4 +1,5 @@
 //! Floating-point scientific planes. Independent from the web image allowlist.
+mod blosc;
 mod zarr;
 pub use zarr::{ome_level, zarr_slice, OmeLevel};
 mod hdf;

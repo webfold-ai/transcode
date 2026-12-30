@@ -79,7 +79,7 @@ fn ome_and_zarr() {
     );
     assert!(zarr_slice(meta, 0, 24, |_| Err("store".into())).is_err());
     assert!(zarr_slice(meta, 0, 23, |_| panic!()).is_err());
-    assert!(zarr_slice(&meta.replace("gzip", "blosc"), 0, 24, |_| panic!()).is_err());
+    assert!(zarr_slice(&meta.replace("gzip", "unsupported"), 0, 24, |_| panic!()).is_err());
     assert!(zarr_slice(meta, 0, 24, |_| Ok(Some(vec![0; 40]))).is_err());
 }
 
@@ -107,4 +107,110 @@ fn unsupported_or_malformed_layouts() {
     for i in 0..meta.len() {
         assert!(transcode::scientific::zarr_slice(&meta[..i], 0, 24, |_| Ok(None)).is_err());
     }
+}
+fn expected(i: usize) -> Vec<f64> {
+    (0..512)
+        .map(|x| ((i * 512 + x) % 73) as f64 - 33.)
+        .collect()
+}
+#[test]
+fn compressed_dicom() {
+    for d in [
+        include_bytes!("arrays/frames.dcm").as_slice(),
+        include_bytes!("arrays/rle.dcm").as_slice(),
+        include_bytes!("arrays/deflated.dcm").as_slice(),
+    ] {
+        for i in 0..2 {
+            assert_eq!(
+                dicom_frame(d, i, 1024).unwrap().samples,
+                expected(i)
+                    .into_iter()
+                    .map(|v| 2. * v - 5.)
+                    .collect::<Vec<_>>()
+            )
+        }
+        assert!(dicom_frame(d, 1, 1023).is_err());
+        assert!(dicom_frame(&d[..d.len() - 8], 0, 1024).is_err());
+    }
+    let d = include_bytes!("arrays/jpeg.dcm");
+    let p = dicom_frame(d, 1, 1024).unwrap();
+    for (j, x) in p.samples[..8].iter().enumerate() {
+        assert!((x - (51. + 2. * j as f64)).abs() <= 2.)
+    }
+    let mut invalid = *d;
+    let k = d
+        .windows(8)
+        .position(|x| x == [254, 255, 0, 224, 8, 0, 0, 0])
+        .unwrap();
+    invalid[k + 12] = 1;
+    assert!(dicom_frame(&invalid, 1, 1024).is_err());
+}
+#[test]
+fn blosc_and_v3() {
+    use transcode::scientific::zarr_slice;
+    let m = r#"{"shape":[2,16,32],"chunks":[2,16,32],"zarr_format":2,"compressor":{"id":"blosc"},"dtype":"<i2","filters":null,"order":"C","fill_value":0}"#;
+    for d in [
+        include_bytes!("arrays/lz41.blosc").as_slice(),
+        include_bytes!("arrays/lz42.blosc"),
+        include_bytes!("arrays/lz4hc1.blosc"),
+        include_bytes!("arrays/zlib1.blosc"),
+        include_bytes!("arrays/blosclz0.blosc"),
+    ] {
+        assert_eq!(
+            zarr_slice(m, 1, 1024, |_| Ok(Some(d.to_vec())))
+                .unwrap()
+                .samples,
+            expected(1)
+        );
+        let mut bad = d.to_vec();
+        bad[16] = 255;
+        assert!(zarr_slice(m, 0, 1024, |_| Ok(Some(bad.clone()))).is_err())
+    }
+    let multi = m.replace("2,16,32", "128,16,32");
+    let d = include_bytes!("arrays/multi.blosc");
+    assert_eq!(
+        zarr_slice(&multi, 127, 65536, |_| Ok(Some(d.to_vec())))
+            .unwrap()
+            .samples,
+        expected(127)
+    );
+    let mut bad = *d;
+    bad.copy_within(16..20, 20);
+    assert!(zarr_slice(&multi, 0, 65536, |_| Ok(Some(bad.to_vec()))).is_err());
+    let v = include_str!("arrays/v3.json");
+    let mut d = *include_bytes!("arrays/v3.bin");
+    assert_eq!(
+        zarr_slice(v, 0, 1024, |k| {
+            assert_eq!(k, "c/0/0/0");
+            Ok(Some(d.to_vec()))
+        })
+        .unwrap()
+        .samples,
+        expected(0)
+    );
+    d[53] ^= 1;
+    assert!(zarr_slice(v, 1, 1024, |_| Ok(Some(d.to_vec()))).is_err());
+    assert!(zarr_slice(&v.replace("bytes", "transpose"), 1, 1024, |_| panic!()).is_err())
+}
+#[test]
+fn hdf5_layouts() {
+    let modern = include_bytes!("arrays/modern.h5").as_slice();
+    let legacy = include_bytes!("arrays/legacy.h5").as_slice();
+    for (d, names) in [
+        (legacy, &["single", "many", "growing"][..]),
+        (modern, &["single", "many", "growing", "small", "paged"][..]),
+    ] {
+        for name in names {
+            for i in 0..2 {
+                let p = hdf5_slice(d, name, i, 1024)
+                    .unwrap_or_else(|e| panic!("{name} ({}) {e}", d.len()));
+                assert_eq!(p.samples, expected(i));
+            }
+        }
+    }
+    let mut bad = modern.to_vec();
+    bad[2186] ^= 1;
+    assert!(hdf5_slice(&bad, "many", 0, 1024).is_err());
+    bad[1429] = 0;
+    assert!(hdf5_slice(&bad, "growing", 0, 1024).is_err());
 }

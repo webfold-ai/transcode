@@ -25,7 +25,7 @@ fn object(d: &[u8], offset: usize) -> R<Messages<'_>> {
     let modern = obj.starts_with(b"OHDR");
     let (mut buf, extra) = if modern {
         check(num(obj, 4, 1)? == 2)?;
-        let flags = obj[5];
+        let flags = num(obj, 5, 1)?;
         let p = 6 + 16 * usize::from(flags & 32 != 0) + 4 * usize::from(flags & 16 != 0);
         let n = 1 << (flags & 3);
         (
@@ -194,15 +194,24 @@ fn filters(f: &[u8], width: usize) -> R<Vec<usize>> {
     let old = num(f, 0, 1)? == 1;
     check(old || f[0] == 2)?;
     let count = num(f, 1, 1)?;
-    check(count <= 2)?;
+    check(count <= 3)?;
     let mut ids = vec![];
     let mut p = if old { 8 } else { 2 };
     for _ in 0..count {
         let id = num(f, p, 2)?;
         let name = if old { num(f, p + 2, 2)? } else { 0 };
         p += if old { 8 } else { 6 };
-        check(num(f, p - 2, 2)? == 1 && matches!(id, 1 | 2) && !ids.contains(&id))?;
+        check(
+            num(f, p - 2, 2)? == usize::from(id != 3)
+                && matches!(id, 1..=3)
+                && !ids.contains(&id)
+                && !ids.contains(&3),
+        )?;
         p += name;
+        if id == 3 {
+            ids.push(id);
+            continue;
+        }
         let value = num(f, p, 4)?;
         check(id != 2 || value == width)?;
         p += if old { 8 } else { 4 };
@@ -210,7 +219,31 @@ fn filters(f: &[u8], width: usize) -> R<Vec<usize>> {
     }
     Ok(ids)
 }
-fn blocks(d: &[u8], layout: &[u8], a: &Array, ids: &[usize]) -> R<Plane> {
+fn fletcher(buf: &mut Vec<u8>) -> R<()> {
+    let n = buf.len().checked_sub(4).ok_or("short Fletcher32")?;
+    let (mut a, mut b) = (0xffffu32, 0xffffu32);
+    for pair in buf[..n].chunks(2) {
+        a += u16::from_le_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]) as u32;
+        a = (a & 65535) + (a >> 16);
+        b += a;
+        b = (b & 65535) + (b >> 16);
+    }
+    check(buf[n..n + 2] == (a as u16).to_be_bytes() && buf[n + 2..] == (b as u16).to_be_bytes())?;
+    buf.truncate(n);
+    Ok(())
+}
+fn record(r: &[u8], filtered: bool, size: usize) -> R<(usize, usize)> {
+    let stride = r.len();
+    let len = if filtered {
+        check((13..=20).contains(&stride) && num(r, stride - 4, 4)? == 0)?;
+        num(r, 8, stride - 12)?
+    } else {
+        check(stride == 8)?;
+        size
+    };
+    Ok((addr(r, 0)?, len))
+}
+fn blocks(d: &[u8], layout: &[u8], a: &Array, ids: &[usize], first_grows: bool) -> R<Plane> {
     let rank = a.shape.len();
     let mut chunks = Vec::new();
     let mut records = BTreeMap::new();
@@ -221,30 +254,43 @@ fn blocks(d: &[u8], layout: &[u8], a: &Array, ids: &[usize]) -> R<Plane> {
         }
         check(num(layout, 11 + 4 * rank, 4)? == a.ty.bytes)?;
         product(&chunks, 8_388_608)?;
-        let tree = tail(d, addr(layout, 3)?)?;
-        check(tree.starts_with(b"TREE\x01\x00"))?;
-        let count = num(tree, 6, 2)?;
-        for j in 0..count {
-            let pos = 24 + j * (24 + rank * 8);
-            let mut ordinal = 0;
-            for (i, &step) in chunks.iter().enumerate() {
-                let x = addr(tree, pos + 8 + 8 * i)?;
-                check(x < a.shape[i] && x % step == 0)?;
-                ordinal = ordinal * a.shape[i].div_ceil(step) + x / step;
+        let mut pending = vec![(addr(layout, 3)?, None)];
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some((at, expected)) = pending.pop() {
+            check(visited.insert(at) && visited.len() <= 65536)?;
+            let tree = tail(d, at)?;
+            check(tree.starts_with(b"TREE\x01"))?;
+            let level = num(tree, 5, 1)?;
+            check(level <= 16 && expected.is_none_or(|v| level == v))?;
+            let count = num(tree, 6, 2)?;
+            check(count > 0 && count + pending.len() + visited.len() + records.len() <= 131072)?;
+            for j in 0..count {
+                let pos = 24 + j * (24 + rank * 8);
+                if level != 0 {
+                    pending.push((addr(tree, pos + 16 + rank * 8)?, Some(level - 1)));
+                    continue;
+                }
+                let mut ordinal = 0;
+                for (i, &step) in chunks.iter().enumerate() {
+                    let x = addr(tree, pos + 8 + 8 * i)?;
+                    check(x < a.shape[i] && x % step == 0)?;
+                    ordinal = ordinal * a.shape[i].div_ceil(step) + x / step;
+                }
+                check(addr(tree, pos + 8 + 8 * rank)? == 0 && num(tree, pos + 4, 4)? == 0)?;
+                check(
+                    records
+                        .insert(
+                            ordinal,
+                            (addr(tree, pos + 16 + 8 * rank)?, num(tree, pos, 4)?),
+                        )
+                        .is_none(),
+                )?;
             }
-            check(addr(tree, pos + 8 + 8 * rank)? == 0 && num(tree, pos + 4, 4)? == 0)?;
-            check(
-                records
-                    .insert(
-                        ordinal,
-                        (addr(tree, pos + 16 + 8 * rank)?, num(tree, pos, 4)?),
-                    )
-                    .is_none(),
-            )?;
         }
     } else {
+        let flags = num(layout, 2, 1)?;
         check(
-            matches!(layout[0], 4 | 5) && num(layout, 2, 1)? == 0 && num(layout, 3, 1)? == rank + 1,
+            matches!(layout[0], 4 | 5) && matches!(flags, 0 | 2) && num(layout, 3, 1)? == rank + 1,
         )?;
         let width = num(layout, 4, 1)?;
         check(matches!(width, 1 | 2 | 4 | 8))?;
@@ -254,30 +300,104 @@ fn blocks(d: &[u8], layout: &[u8], a: &Array, ids: &[usize]) -> R<Plane> {
         check(num(layout, 5 + rank * width, width)? == a.ty.bytes)?;
         let size = product(&chunks, 8_388_608)? * a.ty.bytes;
         let p = 5 + width * (rank + 1);
-        check(num(layout, p, 1)? == 3)?;
-        let offset = addr(layout, p + 2)?;
-        let h = tail(d, offset)?;
-        check(h.starts_with(b"FAHD\0"))?;
-        let n = addr(h, 8)?;
-        let stride = num(h, 6, 1)?;
-        check(
-            n <= 65536
-                && n <= 1usize
-                    .checked_shl(num(h, 7, 1)? as u32)
-                    .ok_or("index page")?,
-        )?;
-        let items = tail(d, addr(h, 16)?)?;
-        check(items.starts_with(b"FADB\0") && addr(items, 6)? == offset)?;
-        for i in 0..n {
-            let r = part(items, 14 + i * stride, stride)?;
-            let len = if ids.is_empty() {
-                check(stride == 8)?;
-                size
-            } else {
-                check((13..=20).contains(&stride) && num(r, stride - 4, 4)? == 0)?;
-                num(r, 8, stride - 12)?
-            };
-            records.insert(i, (addr(r, 0)?, len));
+        let kind = num(layout, p, 1)?;
+        let filtered = !ids.is_empty();
+        check(flags == 0 || (kind == 1 && filtered))?;
+        let nblocks: usize = a
+            .shape
+            .iter()
+            .zip(&chunks)
+            .map(|(x, c)| x.div_ceil(*c))
+            .product();
+        match kind {
+            1 => {
+                check(nblocks == 1 && filtered == (flags == 2))?;
+                let data = if filtered {
+                    check(num(layout, p + 9, 4)? == 0)?;
+                    (addr(layout, p + 13)?, addr(layout, p + 1)?)
+                } else {
+                    (addr(layout, p + 1)?, size)
+                };
+                records.insert(0, data);
+            }
+            2 => {
+                check(!filtered)?;
+                let start = addr(layout, p + 1)?;
+                return a.chunks(&chunks, 0., |_, i, size| {
+                    let pos = i
+                        .checked_mul(size)
+                        .and_then(|x| x.checked_add(start))
+                        .ok_or("HDF5 offset")?;
+                    Ok(Some(part(d, pos, size)?.to_vec()))
+                });
+            }
+            4 => {
+                // Leading unlimited dimension, default index geometry, inline and direct entries.
+                check(
+                    first_grows && part(layout, p + 1, 5)? == [32, 4, 4, 16, 10] && nblocks <= 52,
+                )?;
+                let offset = addr(layout, p + 6)?;
+                let h = tail(d, offset)?;
+                check(
+                    h.starts_with(b"EAHD\0")
+                        && num(h, 5, 1)? == usize::from(filtered)
+                        && part(h, 7, 5)? == [32, 4, 16, 4, 10]
+                        && addr(h, 44)? == nblocks,
+                )?;
+                let stride = num(h, 6, 1)?;
+                let items = tail(d, addr(h, 60)?)?;
+                check(
+                    items.starts_with(b"EAIB\0")
+                        && num(items, 5, 1)? == h[5] as usize
+                        && addr(items, 6)? == offset,
+                )?;
+                let mut base = 0;
+                for (j, capacity) in [4, 16, 32].into_iter().enumerate() {
+                    if base >= nblocks {
+                        break;
+                    }
+                    let tab = if j == 0 {
+                        tail(items, 14)?
+                    } else {
+                        let data = tail(d, addr(items, 14 + 4 * stride + 8 * (j - 1))?)?;
+                        check(
+                            data.starts_with(b"EADB\0")
+                                && num(data, 5, 1)? == h[5] as usize
+                                && addr(data, 6)? == offset
+                                && num(data, 14, 4)? == if j == 1 { 0 } else { 48 },
+                        )?;
+                        tail(data, 18)?
+                    };
+                    for i in 0..capacity.min(nblocks - base) {
+                        records.insert(
+                            base + i,
+                            record(part(tab, i * stride, stride)?, filtered, size)?,
+                        );
+                    }
+                    base += capacity
+                }
+            }
+            3 => {
+                let offset = addr(layout, p + 2)?;
+                let h = tail(d, offset)?;
+                check(h.starts_with(b"FAHD\0"))?;
+                let n = addr(h, 8)?;
+                let stride = num(h, 6, 1)?;
+                check(
+                    n == nblocks
+                        && n <= 65536
+                        && n <= 1usize
+                            .checked_shl(num(h, 7, 1)? as u32)
+                            .ok_or("index page")?,
+                )?;
+                let items = tail(d, addr(h, 16)?)?;
+                check(items.starts_with(b"FADB\0") && addr(items, 6)? == offset)?;
+                for i in 0..n {
+                    let r = part(items, 14 + i * stride, stride)?;
+                    records.insert(i, record(r, filtered, size)?);
+                }
+            }
+            _ => return Err("unsupported chunk index".into()),
         }
     }
     a.chunks(&chunks, 0., |_, i, size| {
@@ -285,7 +405,9 @@ fn blocks(d: &[u8], layout: &[u8], a: &Array, ids: &[usize]) -> R<Plane> {
         check(len <= size * 2 + 1024)?;
         let mut buf = part(d, at, len)?.to_vec();
         for &id in ids.iter().rev() {
-            if id == 1 {
+            if id == 3 {
+                fletcher(&mut buf)?
+            } else if id == 1 {
                 buf = crate::png::zlib_decompress(&buf, size)?
             } else {
                 check(buf.len() == size)?;
@@ -348,7 +470,16 @@ pub(super) fn read(d: &[u8], path: &str, index: usize, limit: usize, netcdf: boo
         1 if layout[0] == 3 && ids.is_empty() => {
             a.contiguous(part(d, addr(layout, 2)?, addr(layout, 10)?)?)?
         }
-        2 => blocks(d, layout, &a, &ids)?,
+        0 if layout[0] == 3 && ids.is_empty() => {
+            a.contiguous(part(layout, 4, num(layout, 2, 2)?)?)?
+        }
+        2 => {
+            let first_grows = num(space, 2, 1)? & 1 == 1
+                && part(space, p + 8 * rank, 8)? == [255; 8]
+                && part(space, p + 8 * (rank + 1), 8 * (rank - 1))?
+                    == part(space, p + 8, 8 * (rank - 1))?;
+            blocks(d, layout, &a, &ids, first_grows)?
+        }
         _ => return Err("unsupported HDF5 layout".into()),
     };
     if netcdf {
