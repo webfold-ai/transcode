@@ -33,3 +33,5 @@ pub mod opus_tables;
 pub mod png;
 pub mod preview;
 pub mod webp;
+
+pub mod resample;
